@@ -32,10 +32,36 @@ Add `tofu` to your `package.blood`:
 ```blood
 Dep {
     name: "tofu"
-    source: .Git { url: "https://github.com/immannino/tofu.git", tag: "v0.1.0" }
+    source: .Git { url: "https://github.com/immannino/tofu.git", tag: "v0.1.1" }
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
 }
 ```
+
+### Zero-Install `blood run` (`go tool` / `go generate` Style)
+
+Pin `tofu` in a `tools/` workspace member and invoke it via `blood run` with zero global binary install:
+
+```blood
+// tools/tofu.blood — full CLI (migrations + offline commands)
+namespace tools.tofu
+pub fn main() -> u8 { provide { std.sys.Host } { tofu.cli_main() } }
+```
+
+For codegen/CI pipelines (`embed`, `lint`, `create`) that should hold **zero network/random/TLS capabilities**, use the offline entry points (`needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }` only):
+
+```blood
+// tools/gen.blood — chain tofu embed + bsqlc + boapi in one `blood run tools.gen`
+namespace tools.gen
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let code = tofu.exec_offline(["embed", "--dir", "migrations", "--out", "src/migrations.gen.blood"])
+        if code != 0u8 { return code }
+        tofu.exec_offline(["lint", "--dir", "migrations", "--strict"])
+    }
+}
+```
+
+Available programmatic helpers: `tofu.cli_main()`, `tofu.exec(args)`, `tofu.run_cli(args)`, and zero-network `tofu.cli_main_offline()`, `tofu.exec_offline(args)`, `tofu.run_offline_cli(args)`.
 
 ### Build the CLI Binary
 

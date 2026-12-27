@@ -260,5 +260,15 @@ test "CLI end-to-end workflow against file-backed SQLite database" {
         // Unknown command returns exit code 2
         let bad_cmd: CliOutcome = run_cli(["does-not-exist"])
         assert bad_cmd.code == 2u8
+
+        // Offline helpers run lint/embed/version without needing network/clock/random capabilities
+        let off_ver: CliOutcome = run_offline_cli(["version"])
+        assert off_ver.code == 0u8
+        assert off_ver.stdout.contains(VERSION)
+        let off_db: CliOutcome = run_offline_cli(["up"])
+        assert off_db.code == 2u8
+        assert off_db.stderr.contains("database connection")
+        assert exec_offline(["version"]) == 0u8
+        assert exec(["version"]) == 0u8
     }
 }

@@ -718,8 +718,22 @@ priv fn dispatch_with_url(
     )
 }
 
-/// Run the `tofu` CLI with parsed argument strings (testable in-process).
-pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn is_offline_cmd(cmd: str) -> bool {
+    cmd == "help"
+        || cmd == "--help"
+        || cmd == "-h"
+        || cmd == "version"
+        || cmd == "--version"
+        || cmd == "-V"
+        || cmd == "init"
+        || cmd == "create"
+        || cmd == "lint"
+        || cmd == "embed"
+}
+
+/// Run only offline `tofu` CLI commands (`init`, `create`, `lint`, `embed`, `version`, `help`)
+/// without requiring network, DNS, poll, randomness, or TLS root capabilities.
+pub fn run_offline_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if args.len() == 0u64 {
         return ok_out(HELP_TEXT)
     }
@@ -787,6 +801,31 @@ pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, st
         }
     }
 
+    err_out(
+        "command '${cmd}' requires a database connection; use `tofu.run_cli` / `tofu.exec` (or call `tofu.up(...)` inside your `provide { ... }` layer)",
+        flags.json,
+    )
+}
+
+/// Run the `tofu` CLI with parsed argument strings (testable in-process).
+pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if args.len() == 0u64 || is_offline_cmd(args[0]) {
+        return run_offline_cli(args)
+    }
+    let cmd: str = args[0].clone()
+
+    let flags: CliFlags = try {
+        parse_flags(args.view_of(), 1u64)?
+    } catch {
+        e => return err_out(e.message(), false),
+    }
+
+    let cfg: Config = try {
+        load_config(flags.config_path)?
+    } catch {
+        e => return err_out(e.message(), flags.json),
+    }
+
     let is_db_cmd: bool = cmd == "status"
         || cmd == "plan"
         || cmd == "up"
@@ -822,19 +861,46 @@ pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, st
     dispatch_with_url(db_url, cmd, migrations.view_of(), opts, flags)
 }
 
+priv fn write_cli_outcome(out: CliOutcome) -> u8 needs { std.sys.Stdio } {
+    if out.stdout.len() > 0u64 {
+        let bs: [u8] = out.stdout
+        let _ = (try std.sys.Stdio.write_out(bs)).ok()
+    }
+    if out.stderr.len() > 0u64 {
+        let bs: [u8] = out.stderr
+        let _ = (try std.sys.Stdio.write_err_bytes(bs)).ok()
+    }
+    out.code
+}
+
+/// Run offline `tofu` commands with explicit args, writing stdout/stderr and returning the exit code.
+/// Ideal for zero-network `tools/gen.blood` (`blood run`) codegen pipelines (`tofu embed`, `tofu lint`).
+pub fn exec_offline(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    write_cli_outcome(run_offline_cli(args))
+}
+
+/// Forward process arguments (`std.os.args()`) into `tofu.exec_offline`.
+pub fn cli_main_offline() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    exec_offline(std.os.args())
+}
+
+/// Run any `tofu` CLI command with explicit args, writing stdout/stderr and returning the exit code.
+pub fn exec(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if args.len() == 0u64 || is_offline_cmd(args[0]) {
+        return exec_offline(args)
+    }
+    write_cli_outcome(run_cli(args))
+}
+
+/// Forward process arguments (`std.os.args()`) into `tofu.exec`.
+/// Lets any Blood workspace run `tofu` via `blood run` with zero global binary install.
+pub fn cli_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    exec(std.os.args())
+}
+
 /// CLI entrypoint (`tofu.main`).
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args: Vec<str> = std.os.args()
-        let out: CliOutcome = run_cli(args)
-        if out.stdout.len() > 0u64 {
-            let bs: [u8] = out.stdout
-            let _ = (try std.sys.Stdio.write_out(bs)).ok()
-        }
-        if out.stderr.len() > 0u64 {
-            let bs: [u8] = out.stderr
-            let _ = (try std.sys.Stdio.write_err_bytes(bs)).ok()
-        }
-        out.code
+        cli_main()
     }
 }
