@@ -1,0 +1,177 @@
+/// Tests for migration filename/directive parsing and dialect-aware SQL statement splitting.
+namespace tofu;
+
+test "parse_filename accepts sequential and timestamp versions" {
+    let (v1, n1, p1) = parse_filename("0001_create_users.sql")?
+    assert v1 == 1i64
+    assert n1 == "create_users"
+    assert p1 == "0001"
+
+    let (v2, n2, p2) = parse_filename("migrations/20261227101500_add-posts_idx.sql")?
+    assert v2 == 20261227101500i64
+    assert n2 == "add-posts_idx"
+    assert p2 == "20261227101500"
+}
+
+test "parse_filename rejects malformed filenames" {
+    assert (try parse_filename("0001_create_users.txt")).is_err()
+    assert (try parse_filename("create_users.sql")).is_err()
+    assert (try parse_filename("0000_zero.sql")).is_err()
+    assert (try parse_filename("_missing_ver.sql")).is_err()
+    assert (try parse_filename("0001_.sql")).is_err()
+    assert (try parse_filename("0001_bad name.sql")).is_err()
+    assert (try parse_filename("abc_users.sql")).is_err()
+}
+
+test "parse_migration supports tofu, goose, dbmate, and raw SQL formats" {
+    let tofu_sql: str = """
+    -- +tofu Up
+    CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL);
+    -- +tofu Down
+    DROP TABLE users;
+    """
+    let m1: Migration = parse_migration("0001_users.sql", tofu_sql)?
+    assert m1.version == 1i64
+    assert m1.name == "users"
+    assert m1.up == "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL);"
+    assert m1.down == "DROP TABLE users;"
+    assert !m1.no_tx
+    assert m1.has_down()
+
+    let goose_sql: str = """
+    -- +goose NO TRANSACTION
+    -- +goose Up
+    CREATE INDEX CONCURRENTLY idx_users_email ON users(email);
+    -- +goose Down
+    DROP INDEX CONCURRENTLY idx_users_email;
+    """
+    let m2: Migration = parse_migration("0002_idx.sql", goose_sql)?
+    assert m2.version == 2i64
+    assert m2.no_tx
+    assert m2.up.contains("CREATE INDEX CONCURRENTLY")
+    assert m2.down.contains("DROP INDEX CONCURRENTLY")
+
+    let dbmate_sql: str = """
+    -- migrate:up transaction:false
+    VACUUM;
+    -- migrate:down
+    SELECT 1;
+    """
+    let m3: Migration = parse_migration("0003_vacuum.sql", dbmate_sql)?
+    assert m3.no_tx
+    assert m3.up == "VACUUM;"
+    assert m3.down == "SELECT 1;"
+
+    let raw_sql: str = "CREATE TABLE notes (id INTEGER PRIMARY KEY);"
+    let m4: Migration = parse_migration("0004_notes.sql", raw_sql)?
+    assert !m4.no_tx
+    assert m4.up == raw_sql
+    assert !m4.has_down()
+}
+
+test "parse_migration normalizes CRLF line endings for consistent checksums" {
+    let lf: Migration = parse_migration("0001_a.sql", "-- +tofu Up\nCREATE TABLE a(id INT);\n-- +tofu Down\nDROP TABLE a;\n")?
+    let crlf: Migration = parse_migration("0001_a.sql", "-- +tofu Up\r\nCREATE TABLE a(id INT);\r\n-- +tofu Down\r\nDROP TABLE a;\r\n")?
+    assert lf.checksum() == crlf.checksum()
+    assert lf.up == crlf.up
+    assert lf.down == crlf.down
+}
+
+test "split_statements handles quotes, comments, and escapes" {
+    let script: str = """
+    -- leading ; comment
+    CREATE TABLE t (a TEXT DEFAULT 'hello; ''world''');
+    /* multi-line ;
+       block comment */
+    INSERT INTO "my;table" (`col;1`) VALUES ('semi;colon');
+    -- trailing comment only
+    """
+    let stmts: Vec<str> = split_statements(script, sql.Dialect.Sqlite)?
+    assert stmts.len() == 2u64
+    assert stmts[0].contains("CREATE TABLE t")
+    assert stmts[0].contains("'hello; ''world'''")
+    assert stmts[1].contains("INSERT INTO")
+}
+
+test "split_statements handles PostgreSQL dollar quotes, E-strings, and nested block comments" {
+    let pg_script: str = """
+    /* outer /* nested ; comment */ still comment ; */
+    DO $$body$$
+    BEGIN
+        PERFORM 1;
+        PERFORM 'a;b';
+    END
+    $$body$$;
+    INSERT INTO logs(msg) VALUES (E'don\\'t; split');
+    CREATE FUNCTION foo() RETURNS INT LANGUAGE SQL AS $$$$ SELECT 1; $$$$ ;
+    """
+    let stmts: Vec<str> = split_statements(pg_script, sql.Dialect.Postgres)?
+    assert stmts.len() == 3u64
+    assert stmts[0].contains("DO $$body$$")
+    assert stmts[0].contains("PERFORM 1;")
+    assert stmts[1].contains("E'don\\'t; split'")
+    assert stmts[2].contains("AS $$$$ SELECT 1; $$$$")
+}
+
+test "split_statements handles SQLite triggers with CASE END" {
+    let script: str = """
+    CREATE TABLE audit (id INTEGER PRIMARY KEY, msg TEXT);
+    CREATE TRIGGER trg_items AFTER INSERT ON items
+    WHEN CASE WHEN NEW.id > 0 THEN 1 ELSE 0 END = 1
+    BEGIN
+        INSERT INTO audit(msg) VALUES (CASE WHEN NEW.id = 1 THEN 'one;1' ELSE 'other' END);
+        UPDATE audit SET msg = 'done' WHERE id = NEW.id;
+    END;
+    CREATE TABLE after_trigger (id INTEGER PRIMARY KEY);
+    """
+    let stmts: Vec<str> = split_statements(script, sql.Dialect.Sqlite)?
+    assert stmts.len() == 3u64
+    assert stmts[0].starts_with("CREATE TABLE audit")
+    assert stmts[1].contains("CREATE TRIGGER trg_items")
+    assert stmts[1].contains("UPDATE audit SET msg")
+    assert stmts[1].ends_with("END")
+    assert stmts[2].starts_with("CREATE TABLE after_trigger")
+}
+
+test "split_statements honors StatementBegin and StatementEnd directives" {
+    let script: str = """
+    CREATE TABLE base (id INTEGER PRIMARY KEY);
+    -- +tofu StatementBegin
+    CREATE TRIGGER custom_trg AFTER INSERT ON base BEGIN
+        INSERT INTO log VALUES (1);
+        INSERT INTO log VALUES (2);
+    END;
+    -- +tofu StatementEnd
+    CREATE INDEX idx_base ON base(id);
+    """
+    let stmts: Vec<str> = split_statements(script, sql.Dialect.Postgres)?
+    assert stmts.len() == 3u64
+    assert stmts[0] == "CREATE TABLE base (id INTEGER PRIMARY KEY)"
+    assert stmts[1].contains("INSERT INTO log VALUES (1);")
+    assert stmts[1].contains("INSERT INTO log VALUES (2);")
+    assert stmts[2] == "CREATE INDEX idx_base ON base(id)"
+}
+
+test "split_and_check_spans catches unterminated lexical spans with line numbers" {
+    let (_, q_issue) = split_and_check_spans("SELECT 1;\nSELECT 'unterminated", sql.Dialect.Sqlite)
+    assert q_issue is .Some(iss) && iss.line == 2u64
+
+    let (_, c_issue) = split_and_check_spans("SELECT 1;\n/* open comment", sql.Dialect.Sqlite)
+    assert c_issue is .Some(iss) && iss.line == 2u64
+
+    let (_, d_issue) = split_and_check_spans(r"DO $$ BEGIN PERFORM 1;", sql.Dialect.Postgres)
+    assert d_issue is .Some(iss) && iss.line == 1u64
+
+    let (_, sb_issue) = split_and_check_spans("-- +tofu StatementBegin\nSELECT 1;", sql.Dialect.Sqlite)
+    assert sb_issue is .Some(iss) && iss.line == 1u64
+
+    let (_, se_issue) = split_and_check_spans("SELECT 1;\n-- +tofu StatementEnd", sql.Dialect.Sqlite)
+    assert se_issue is .Some(iss) && iss.line == 2u64
+}
+
+test "detect_tx_control identifies transaction statements" {
+    assert detect_tx_control("  -- cmt\n  BEGIN IMMEDIATE", sql.Dialect.Sqlite) is .Some("BEGIN")
+    assert detect_tx_control("COMMIT", sql.Dialect.Postgres) is .Some("COMMIT")
+    assert detect_tx_control("START TRANSACTION", sql.Dialect.Postgres) is .Some("START TRANSACTION")
+    assert detect_tx_control("CREATE TABLE t (id INT)", sql.Dialect.Sqlite) is .None
+}

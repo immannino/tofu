@@ -1,0 +1,840 @@
+/// `tofu` CLI runner: database-agnostic SQL migrations, offline linter, and Blood embedder.
+namespace tofu;
+
+priv const HELP_TEXT: str = """
+tofu (鹅血 / E Xie — goose blood tofu) — database-agnostic SQL schema migrations for Blood
+
+USAGE:
+  tofu <command> [options]
+
+COMMANDS:
+  init        Scaffold tofu.toml and migrations/ directory
+  create      Create a new migration file (<version>_<name>.sql)
+  status      Show applied, pending, dirty, and mismatched migrations
+  plan        Preview statements for an up or down migration without mutating the DB
+  up          Apply pending migrations
+  down        Roll back applied migrations (1 step by default)
+  redo        Roll back the latest migration and re-apply it
+  verify      Read-only integrity check of DB history vs migration files
+  unlock      Forcefully release a stuck migration lock
+  mark-clean  Clear the dirty flag on a migration version after inspection
+  force       Force the recorded schema version (recovery tool)
+  lint        Offline static safety analysis of migration SQL files
+  embed       Generate deterministic zero-FS Blood migrations + tofu.manifest
+  version     Print tofu version
+  help        Print this help message
+
+COMMON OPTIONS:
+  --dir DIR             Migrations directory (default: migrations or TOFU_DIR)
+  --db URL              Database URL: sqlite://PATH, sqlite::memory:, postgres://... (or TOFU_DATABASE_URL)
+  --table NAME          History table name (default: tofu_migrations or TOFU_TABLE)
+  --lock-table NAME     Lock table name (default: tofu_migrations_lock or TOFU_LOCK_TABLE)
+  --config FILE         Path to tofu.toml
+  --json                Emit structured JSON output (recommended for CI and agents)
+
+COMMAND OPTIONS:
+  create <name>         [--seq | --timestamp] [--no-tx]
+  plan                  [--direction up|down] [--to VER] [--steps N] [--allow-out-of-order]
+  up                    [--to VER] [--steps N] [--dry-run] [--allow-out-of-order] [--no-lock]
+  down                  [--to VER] [--steps N] [--dry-run] [--no-lock]
+  lint                  [--dialect sqlite|postgres|duckdb|mysql] [--require-down] [--strict]
+  embed                 [--out FILE] [--namespace NS] [--check]
+  init                  [--force]
+
+EXIT CODES:
+  0  Success
+  1  Check failed (lint errors, verify issues, or embed --check drift)
+  2  Usage, configuration, I/O, or database error
+"""
+
+/// Captured CLI execution result (used by both `main` and in-process tests).
+@derive(Eq, Show)
+pub struct CliOutcome {
+    pub code: u8,
+    pub stdout: str = "",
+    pub stderr: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+priv struct InitResult {
+    pub ok: bool,
+    pub config_file: str,
+    pub migrations_dir: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CreateResult {
+    pub ok: bool,
+    pub path: str,
+    pub version: i64,
+    pub name: str,
+    pub no_tx: bool,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct UnlockResult {
+    pub ok: bool,
+    pub unlocked: bool,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct MarkCleanResult {
+    pub ok: bool,
+    pub version: i64,
+    pub updated: bool,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct ForceResult {
+    pub ok: bool,
+    pub version: i64,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ErrorJson {
+    pub ok: bool = false,
+    pub error: str,
+}
+
+priv fn ok_out(text: str) -> CliOutcome {
+    CliOutcome { code: 0u8, stdout: text.clone(), stderr: "" }
+}
+
+priv fn fail_check_out(text: str) -> CliOutcome {
+    CliOutcome { code: 1u8, stdout: text.clone(), stderr: "" }
+}
+
+priv fn err_out(msg: str, as_json: bool) -> CliOutcome {
+    if as_json {
+        let body: str = std.json.encode<ErrorJson>(ErrorJson { ok: false, error: msg.clone() })
+        CliOutcome { code: 2u8, stdout: "${body}\n", stderr: "" }
+    } else {
+        CliOutcome { code: 2u8, stdout: "", stderr: "tofu: ${msg}\n" }
+    }
+}
+
+priv fn json_pretty_line<T: std.Json>(val: T) -> str {
+    let raw: str = std.json.encode<T>(val)
+    let pretty: str = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw,
+    }
+    "${pretty}\n"
+}
+
+priv struct CliFlags {
+    priv dir: Option<str> = .None,
+    priv db_url: Option<str> = .None,
+    priv table: Option<str> = .None,
+    priv lock_table: Option<str> = .None,
+    priv config_path: Option<str> = .None,
+    priv dialect: Option<str> = .None,
+    priv direction: Option<str> = .None,
+    priv to_version: Option<i64> = .None,
+    priv max_steps: Option<u64> = .None,
+    priv allow_out_of_order: bool = false,
+    priv dry_run: bool = false,
+    priv no_lock: bool = false,
+    priv json: bool = false,
+    priv strict: bool = false,
+    priv require_down: bool = false,
+    priv seq: bool = false,
+    priv timestamp: bool = false,
+    priv no_tx: bool = false,
+    priv force: bool = false,
+    priv out_file: Option<str> = .None,
+    priv ns: Option<str> = .None,
+    priv check: bool = false,
+    priv positionals: Vec<str> = [],
+}
+
+priv fn take_arg(args: [str], mut i: u64, flag: str) -> str fails { Error } {
+    if i + 1u64 >= args.len() {
+        fail Error.InvalidOption { message: "option '${flag}' requires a value" }
+    }
+    let v: str = args[i + 1u64].clone()
+    i += 2u64
+    v
+}
+
+priv fn parse_flags(args: [str], start: u64) -> CliFlags fails { Error } {
+    let f: CliFlags = CliFlags {}
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--dir" || a == "-d" {
+            f.dir = .Some(take_arg(args, mut i, a)?)
+        } else if a == "--db" || a == "--database-url" {
+            f.db_url = .Some(take_arg(args, mut i, a)?)
+        } else if a == "--table" {
+            f.table = .Some(take_arg(args, mut i, a)?)
+        } else if a == "--lock-table" {
+            f.lock_table = .Some(take_arg(args, mut i, a)?)
+        } else if a == "--config" || a == "-c" {
+            f.config_path = .Some(take_arg(args, mut i, a)?)
+        } else if a == "--dialect" {
+            f.dialect = .Some(take_arg(args, mut i, a)?)
+        } else if a == "--direction" {
+            f.direction = .Some(take_arg(args, mut i, a)?)
+        } else if a == "--to" {
+            let raw: str = take_arg(args, mut i, a)?
+            let v: i64 = try { std.num.parse_i64(raw)? } catch {
+                _ => fail Error.InvalidOption { message: "invalid integer for --to: '${raw}'" },
+            }
+            f.to_version = .Some(v)
+        } else if a == "--steps" || a == "-n" {
+            let raw: str = take_arg(args, mut i, a)?
+            let v: u64 = try { std.num.parse_u64(raw)? } catch {
+                _ => fail Error.InvalidOption { message: "invalid non-negative integer for ${a}: '${raw}'" },
+            }
+            f.max_steps = .Some(v)
+        } else if a == "--out" || a == "-o" {
+            f.out_file = .Some(take_arg(args, mut i, a)?)
+        } else if a == "--namespace" || a == "--ns" {
+            f.ns = .Some(take_arg(args, mut i, a)?)
+        } else if a == "--allow-out-of-order" {
+            f.allow_out_of_order = true
+            i += 1u64
+        } else if a == "--dry-run" {
+            f.dry_run = true
+            i += 1u64
+        } else if a == "--no-lock" {
+            f.no_lock = true
+            i += 1u64
+        } else if a == "--json" {
+            f.json = true
+            i += 1u64
+        } else if a == "--strict" {
+            f.strict = true
+            i += 1u64
+        } else if a == "--require-down" {
+            f.require_down = true
+            i += 1u64
+        } else if a == "--seq" {
+            f.seq = true
+            i += 1u64
+        } else if a == "--timestamp" {
+            f.timestamp = true
+            i += 1u64
+        } else if a == "--no-tx" {
+            f.no_tx = true
+            i += 1u64
+        } else if a == "--force" {
+            f.force = true
+            i += 1u64
+        } else if a == "--check" {
+            f.check = true
+            i += 1u64
+        } else if a.starts_with("-") {
+            fail Error.InvalidOption { message: "unknown option '${a}'" }
+        } else {
+            f.positionals.push(a)
+            i += 1u64
+        }
+    }
+    f
+}
+
+priv fn effective_options(cfg: Config, f: CliFlags) -> Options {
+    Options {
+        table: f.table.clone() ?? cfg.table.clone(),
+        lock_table: f.lock_table.clone() ?? cfg.lock_table.clone(),
+        use_lock: if f.no_lock { false } else { cfg.use_lock },
+        lock_ttl_ms: cfg.lock_ttl_ms,
+        owner: "",
+        target_version: f.to_version,
+        max_steps: f.max_steps,
+        allow_out_of_order: f.allow_out_of_order,
+        dry_run: f.dry_run,
+        verify_checksums: true,
+    }
+}
+
+priv fn effective_dir(cfg: Config, f: CliFlags) -> str {
+    f.dir.clone() ?? cfg.dir.clone()
+}
+
+priv fn effective_db_url(cfg: Config, f: CliFlags) -> str fails { Error } {
+    let url: str = f.db_url.clone() ?? cfg.database_url.clone()
+    if url.trim().len() == 0u64 {
+        fail Error.Config {
+            message: "no database URL configured; pass `--db sqlite://app.db` (or `postgres://...`), set TOFU_DATABASE_URL, or configure `database_url` in tofu.toml",
+        }
+    }
+    url
+}
+
+/// Format a positive integer zero-padded to at least `width` digits.
+priv fn format_zero_padded(v: i64, width: u64) -> str {
+    let raw: str = "${v}"
+    if raw.len() >= width { return raw }
+    let pad: u64 = width - raw.len()
+    let out: str = ""
+    for _ in 0u64..pad { out.push("0") }
+    out.push(raw)
+    out
+}
+
+priv fn normalize_slug(raw: str) -> str fails { Error } {
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0u64 {
+        fail Error.InvalidOption { message: "migration name must not be empty" }
+    }
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    let out: str = ""
+    for i in 0u64..lower.len() {
+        let b: u8 = lower.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 {
+            out.push(lower[i..i + 1u64])
+        } else if b == 32u8 {
+            out.push("_")
+        } else {
+            fail Error.InvalidOption {
+                message: "migration name '${raw}' contains unsupported character; use letters, digits, `_`, or `-`",
+            }
+        }
+    }
+    out
+}
+
+priv fn format_timestamp_version() -> (i64, str) needs { std.sys.Clock } {
+    let dt: std.time.DateTime = std.time.utc(std.sys.Clock.wall())
+    let formatted: str = std.time.format_civil(dt, "%Y%m%d%H%M%S")
+    let ver: i64 = try {
+        std.num.parse_i64(formatted)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 1i64,
+    }
+    (ver, formatted)
+}
+
+priv fn cmd_init(cfg: Config, f: CliFlags) -> CliOutcome needs { std.sys.Fs } {
+    let dir: str = effective_dir(cfg, f)
+    let db_url: str = f.db_url.clone() ?? cfg.database_url.clone()
+    let cfg_file: str = f.config_path.clone() ?? DEFAULT_CONFIG_FILE
+    let res: Result<InitResult, Error> = try {
+        try {
+            if !std.sys.Fs.exists(dir)? {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        } catch {
+            e => fail Error.Io { message: "cannot create directory '${dir}': ${e}" },
+        }
+        let exists: bool = try {
+            std.sys.Fs.exists(cfg_file)?
+        } catch {
+            e => fail Error.Io { message: "cannot check '${cfg_file}': ${e}" },
+        }
+        if exists && !f.force {
+            fail Error.Config { message: "'${cfg_file}' already exists (pass --force to overwrite)" }
+        }
+        let content: str = default_config_toml(dir, db_url)
+        let bytes: [u8] = content
+        try {
+            std.sys.Fs.write_atomic(cfg_file, bytes)?
+        } catch {
+            e => fail Error.Io { message: "cannot write '${cfg_file}': ${e}" },
+        }
+        InitResult { ok: true, config_file: cfg_file, migrations_dir: dir }
+    }
+    match res {
+        .Err(e) => err_out(e.message(), f.json),
+        .Ok(r) => if f.json {
+            ok_out(json_pretty_line(r))
+        } else {
+            ok_out("Initialized tofu:\n  config:     ${r.config_file}\n  migrations: ${r.migrations_dir}\n")
+        },
+    }
+}
+
+priv fn cmd_create(cfg: Config, f: CliFlags) -> CliOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if f.positionals.len() != 1u64 {
+        return err_out("create expects a single <name> argument (e.g. `tofu create create_users`)", f.json)
+    }
+    if f.seq && f.timestamp {
+        return err_out("choose either --seq or --timestamp, not both", f.json)
+    }
+    let dir: str = effective_dir(cfg, f)
+    let res: Result<CreateResult, Error> = try {
+        let slug: str = normalize_slug(f.positionals[0])?
+        try {
+            if !std.sys.Fs.exists(dir)? {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        } catch {
+            e => fail Error.Io { message: "cannot create directory '${dir}': ${e}" },
+        }
+        let (ver, prefix): (i64, str) = if f.timestamp {
+            format_timestamp_version()
+        } else {
+            let existing: Vec<Migration> = load_dir(dir)?
+            let next_v: i64 = if existing.len() == 0u64 {
+                1i64
+            } else {
+                existing[existing.len() - 1u64].version + 1i64
+            }
+            (next_v, format_zero_padded(next_v, 4u64))
+        }
+        let filename: str = "${prefix}_${slug}.sql"
+        let full_path: str = std.path.join(dir, filename)
+        let already: bool = try {
+            std.sys.Fs.exists(full_path)?
+        } catch {
+            e => fail Error.Io { message: "cannot check '${full_path}': ${e}" },
+        }
+        if already {
+            fail Error.Io { message: "migration file '${full_path}' already exists" }
+        }
+        let body: str = ""
+        if f.no_tx {
+            body.push("-- +tofu NO TRANSACTION\n")
+        }
+        body.push("-- +tofu Up\n-- Write your forward migration SQL here.\n\n-- +tofu Down\n-- Write your rollback migration SQL here.\n")
+        let bytes: [u8] = body
+        try {
+            std.sys.Fs.write_atomic(full_path, bytes)?
+        } catch {
+            e => fail Error.Io { message: "cannot write '${full_path}': ${e}" },
+        }
+        CreateResult {
+            ok: true,
+            path: full_path,
+            version: ver,
+            name: slug,
+            no_tx: f.no_tx,
+        }
+    }
+    match res {
+        .Err(e) => err_out(e.message(), f.json),
+        .Ok(r) => if f.json {
+            ok_out(json_pretty_line(r))
+        } else {
+            ok_out("Created ${r.path}\n")
+        },
+    }
+}
+
+priv fn state_label(s: MigrationState) -> str {
+    match s {
+        .Applied => "APPLIED",
+        .Pending => "PENDING",
+        .Dirty => "DIRTY",
+        .ChecksumMismatch => "MISMATCH",
+        .MissingOnDisk => "MISSING",
+        .OutOfOrder => "OUT_OF_ORDER",
+    }
+}
+
+priv fn format_status_human(r: StatusReport) -> str {
+    let out: str = "Dialect: ${r.dialect}  Table: ${r.table}  Current version: ${r.current_version}\n"
+    if r.locked {
+        out.push("Lock:    LOCKED by ${r.lock_owner}\n")
+    }
+    out.push("Summary: ${r.applied_count} applied, ${r.pending_count} pending")
+    if r.dirty_count > 0u64 { out.push(", ${r.dirty_count} dirty") }
+    if r.mismatch_count > 0u64 { out.push(", ${r.mismatch_count} mismatch") }
+    if r.missing_count > 0u64 { out.push(", ${r.missing_count} missing") }
+    if r.out_of_order_count > 0u64 { out.push(", ${r.out_of_order_count} out-of-order") }
+    out.push("\n")
+    for i in 0u64..r.entries.len() {
+        let e = r.entries[i]
+        out.push("  [${state_label(e.state)}] ${e.version}  ${e.name}")
+        if e.no_tx { out.push(" (no-tx)") }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn format_plan_human(r: PlanReport) -> str {
+    let dir_s: str = match r.direction { .Up => "up", .Down => "down" }
+    let out: str = "Plan (${dir_s}, ${r.dialect}): ${r.steps.len()} migration(s)\n"
+    for i in 0u64..r.steps.len() {
+        let st = r.steps[i]
+        out.push("  -> ${st.version}_${st.name} (${st.statements.len()} stmt")
+        if st.no_tx { out.push(", no-tx") }
+        out.push(")\n")
+    }
+    out
+}
+
+priv fn format_run_human(r: RunReport) -> str {
+    let dir_s: str = match r.direction { .Up => "up", .Down => "down" }
+    let out: str = ""
+    if r.dry_run { out.push("[dry-run] ") }
+    out.push("Ran ${r.applied.len()} migration(s) (${dir_s}, ${r.dialect}), current version: ${r.current_version}\n")
+    for i in 0u64..r.applied.len() {
+        let st = r.applied[i]
+        out.push("  ok ${st.version}_${st.name} (${st.statements_run} stmts, ${st.execution_ms}ms)\n")
+    }
+    out
+}
+
+priv fn format_verify_human(r: VerifyReport) -> str {
+    let out: str = ""
+    if r.ok {
+        out.push("Verify OK (${r.dialect}): ${r.checked} applied migration(s) verified\n")
+    } else {
+        out.push("Verify FAILED (${r.dialect}): ${r.issues.len()} issue(s)\n")
+        for i in 0u64..r.issues.len() {
+            let iss = r.issues[i]
+            out.push("  [${iss.code}] ${iss.message}\n")
+        }
+    }
+    out
+}
+
+priv fn format_lint_human(r: LintReport) -> str {
+    let out: str = ""
+    for i in 0u64..r.diagnostics.len() {
+        let d = r.diagnostics[i]
+        let sev: str = match d.severity {
+            .Error => "error",
+            .Warning => "warning",
+            .Info => "info",
+        }
+        out.push("${d.file}:${d.line}: ${sev}[${d.code}]: ${d.message}\n")
+        if d.hint.len() > 0u64 {
+            out.push("  hint: ${d.hint}\n")
+        }
+    }
+    if r.ok {
+        out.push("Lint OK: ")
+    } else {
+        out.push("Lint FAILED: ")
+    }
+    out.push("${r.files_checked} file(s), ${r.error_count} error(s), ${r.warning_count} warning(s)\n")
+    out
+}
+
+priv fn format_embed_human(r: EmbedReport) -> str {
+    let out: str = ""
+    if r.check_only {
+        if r.ok {
+            out.push("Embed check OK: ${r.out_file} (${r.migration_count} migrations, sha256=${r.output_sha256})\n")
+        } else {
+            out.push("Embed check FAILED (drift detected):\n")
+            for i in 0u64..r.reasons.len() {
+                out.push("  - ${r.reasons[i]}\n")
+            }
+        }
+    } else {
+        out.push("Embedded ${r.migration_count} migration(s) -> ${r.out_file}\nManifest -> ${r.manifest_file}\n")
+    }
+    out
+}
+
+/// Execute a DB-backed CLI action inside the active `sql.Db` layer.
+priv fn run_db_subcommand(
+    cmd: str,
+    migrations: [Migration],
+    opts: Options,
+    f: CliFlags,
+) -> CliOutcome needs { sql.Db, std.sys.Clock } {
+    if cmd == "status" {
+        let res: Result<StatusReport, Error> = try status(migrations, opts)
+        return match res {
+            .Err(e) => err_out(e.message(), f.json),
+            .Ok(r) => ok_out(if f.json { json_pretty_line(r) } else { format_status_human(r) }),
+        }
+    }
+    if cmd == "plan" {
+        let dir_str: str = std.text.ascii_lower_str(f.direction.clone() ?? "up")
+        let res: Result<PlanReport, Error> = if dir_str == "up" {
+            try plan_up(migrations, opts)
+        } else if dir_str == "down" {
+            try plan_down(migrations, opts)
+        } else {
+            .Err(Error.InvalidOption { message: "unknown --direction '${dir_str}' (expected 'up' or 'down')" })
+        }
+        return match res {
+            .Err(e) => err_out(e.message(), f.json),
+            .Ok(r) => ok_out(if f.json { json_pretty_line(r) } else { format_plan_human(r) }),
+        }
+    }
+    if cmd == "up" {
+        let res: Result<RunReport, Error> = try up(migrations, opts)
+        return match res {
+            .Err(e) => err_out(e.message(), f.json),
+            .Ok(r) => ok_out(if f.json { json_pretty_line(r) } else { format_run_human(r) }),
+        }
+    }
+    if cmd == "down" {
+        let res: Result<RunReport, Error> = try down(migrations, opts)
+        return match res {
+            .Err(e) => err_out(e.message(), f.json),
+            .Ok(r) => ok_out(if f.json { json_pretty_line(r) } else { format_run_human(r) }),
+        }
+    }
+    if cmd == "redo" {
+        let res: Result<RunReport, Error> = try redo(migrations, opts)
+        return match res {
+            .Err(e) => err_out(e.message(), f.json),
+            .Ok(r) => ok_out(if f.json { json_pretty_line(r) } else { format_run_human(r) }),
+        }
+    }
+    if cmd == "verify" {
+        let res: Result<VerifyReport, Error> = try verify(migrations, opts)
+        return match res {
+            .Err(e) => err_out(e.message(), f.json),
+            .Ok(r) => {
+                let text: str = if f.json { json_pretty_line(r) } else { format_verify_human(r) }
+                if r.ok { ok_out(text) } else { fail_check_out(text) }
+            },
+        }
+    }
+    if cmd == "unlock" {
+        let res: Result<bool, Error> = try force_unlock(opts)
+        return match res {
+            .Err(e) => err_out(e.message(), f.json),
+            .Ok(unlocked) => {
+                if f.json {
+                    ok_out(json_pretty_line(UnlockResult { ok: true, unlocked }))
+                } else if unlocked {
+                    ok_out("Lock released.\n")
+                } else {
+                    ok_out("No active migration lock found.\n")
+                }
+            },
+        }
+    }
+    if cmd == "mark-clean" {
+        if f.positionals.len() != 1u64 {
+            return err_out("mark-clean expects a single <version> integer argument", f.json)
+        }
+        let ver: i64 = try {
+            std.num.parse_i64(f.positionals[0])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return err_out("invalid version integer '${f.positionals[0]}'", f.json),
+        }
+        let res: Result<bool, Error> = try mark_clean(ver, opts)
+        return match res {
+            .Err(e) => err_out(e.message(), f.json),
+            .Ok(updated) => {
+                if f.json {
+                    ok_out(json_pretty_line(MarkCleanResult { ok: true, version: ver, updated }))
+                } else if updated {
+                    ok_out("Marked version ${ver} clean.\n")
+                } else {
+                    ok_out("No history row found for version ${ver}.\n")
+                }
+            },
+        }
+    }
+    if cmd == "force" {
+        if f.positionals.len() != 1u64 {
+            return err_out("force expects a single <version> integer argument (>= 0)", f.json)
+        }
+        let ver: i64 = try {
+            std.num.parse_i64(f.positionals[0])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return err_out("invalid version integer '${f.positionals[0]}'", f.json),
+        }
+        let res: Result<(), Error> = try force_version(ver, opts)
+        return match res {
+            .Err(e) => err_out(e.message(), f.json),
+            .Ok(_) => {
+                if f.json {
+                    ok_out(json_pretty_line(ForceResult { ok: true, version: ver }))
+                } else {
+                    ok_out("Forced schema version to ${ver}.\n")
+                }
+            },
+        }
+    }
+    err_out("unknown database command '${cmd}'", f.json)
+}
+
+/// Dispatch `db_url` to a built-in CLI driver (`sql.sqlite` or `sql.pg`) and run `cmd`.
+priv fn dispatch_with_url(
+    db_url: str,
+    cmd: str,
+    migrations: [Migration],
+    opts: Options,
+    f: CliFlags,
+) -> CliOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if db_url == "sqlite::memory:" || db_url == ":memory:" {
+        return try {
+            provide { sql.sqlite.Memory } {
+                run_db_subcommand(cmd, migrations, opts, f)
+            }
+        } catch {
+            err => err_out("failed to open in-memory sqlite database: ${err}", f.json),
+        }
+    }
+    if db_url.starts_with("sqlite://") {
+        let path: str = db_url[9u64..db_url.len()].clone()
+        if path.len() == 0u64 {
+            return err_out("sqlite:// URL requires a file path", f.json)
+        }
+        return try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                run_db_subcommand(cmd, migrations, opts, f)
+            }
+        } catch {
+            err => err_out("failed to open sqlite database '${path}': ${err}", f.json),
+        }
+    }
+    if db_url.starts_with("sqlite:") {
+        let path: str = db_url[7u64..db_url.len()].clone()
+        if path.len() == 0u64 {
+            return err_out("sqlite: URL requires a file path", f.json)
+        }
+        return try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                run_db_subcommand(cmd, migrations, opts, f)
+            }
+        } catch {
+            err => err_out("failed to open sqlite database '${path}': ${err}", f.json),
+        }
+    }
+    if db_url.starts_with("file:") {
+        let path: str = db_url[5u64..db_url.len()].clone()
+        if path.len() == 0u64 {
+            return err_out("file: URL requires a file path", f.json)
+        }
+        return try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                run_db_subcommand(cmd, migrations, opts, f)
+            }
+        } catch {
+            err => err_out("failed to open sqlite database '${path}': ${err}", f.json),
+        }
+    }
+    if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
+        let pool: sql.pg.Pool = try {
+            sql.pg.Pool.open_url(db_url)?
+        } catch {
+            err => return err_out("failed to configure PostgreSQL pool: ${err}", f.json),
+        }
+        defer pool.close()
+        return provide { sql.pg.Pooled(pool) } {
+            run_db_subcommand(cmd, migrations, opts, f)
+        }
+    }
+    err_out(
+        "unsupported database URL '${db_url}'. CLI supports `sqlite://<path>`, `sqlite::memory:`, `file:<path>`, and `postgres://...`. For DuckDB (czernina), MySQL, or custom databases, call `tofu.up(...)` inside your `provide { ... }` Blood layer.",
+        f.json,
+    )
+}
+
+/// Run the `tofu` CLI with parsed argument strings (testable in-process).
+pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if args.len() == 0u64 {
+        return ok_out(HELP_TEXT)
+    }
+    let cmd: str = args[0].clone()
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return ok_out(HELP_TEXT)
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return ok_out("tofu ${VERSION}\n")
+    }
+
+    let flags: CliFlags = try {
+        parse_flags(args.view_of(), 1u64)?
+    } catch {
+        e => return err_out(e.message(), false),
+    }
+
+    if cmd == "init" {
+        let init_cfg: Config = Config {}
+        apply_env_overrides(mut init_cfg)
+        return cmd_init(init_cfg, flags)
+    }
+
+    let cfg: Config = try {
+        load_config(flags.config_path)?
+    } catch {
+        e => return err_out(e.message(), flags.json),
+    }
+
+    if cmd == "create" {
+        return cmd_create(cfg, flags)
+    }
+    if cmd == "lint" {
+        let dir: str = effective_dir(cfg, flags)
+        let dialect: str = flags.dialect.clone() ?? (if cfg.dialect.len() > 0u64 { cfg.dialect.clone() } else { "sqlite" })
+        let lopts: LintOptions = LintOptions {
+            dialect,
+            require_down: flags.require_down || cfg.require_down,
+            strict: flags.strict,
+        }
+        let res: Result<LintReport, Error> = try lint_dir(dir, lopts)
+        return match res {
+            .Err(e) => err_out(e.message(), flags.json),
+            .Ok(r) => {
+                let text: str = if flags.json { json_pretty_line(r) } else { format_lint_human(r) }
+                if r.ok { ok_out(text) } else { fail_check_out(text) }
+            },
+        }
+    }
+    if cmd == "embed" {
+        let dir: str = effective_dir(cfg, flags)
+        let out_file: str = flags.out_file.clone() ?? cfg.embed_out.clone()
+        if out_file.trim().len() == 0u64 {
+            return err_out("embed requires `--out FILE` (or `[embed] out = ...` in tofu.toml)", flags.json)
+        }
+        let ns: str = flags.ns.clone() ?? cfg.embed_namespace.clone()
+        let eopts: EmbedOptions = EmbedOptions { ns, source_dir: dir.clone() }
+        let res: Result<EmbedReport, Error> = try embed_dir(dir, out_file, eopts, flags.check)
+        return match res {
+            .Err(e) => err_out(e.message(), flags.json),
+            .Ok(r) => {
+                let text: str = if flags.json { json_pretty_line(r) } else { format_embed_human(r) }
+                if r.ok { ok_out(text) } else { fail_check_out(text) }
+            },
+        }
+    }
+
+    let is_db_cmd: bool = cmd == "status"
+        || cmd == "plan"
+        || cmd == "up"
+        || cmd == "down"
+        || cmd == "redo"
+        || cmd == "verify"
+        || cmd == "unlock"
+        || cmd == "mark-clean"
+        || cmd == "force"
+    if !is_db_cmd {
+        return err_out("unknown command '${cmd}' (run `tofu --help` for usage)", flags.json)
+    }
+
+    let db_url: str = try {
+        effective_db_url(cfg, flags)?
+    } catch {
+        e => return err_out(e.message(), flags.json),
+    }
+
+    let needs_files: bool = cmd != "unlock" && cmd != "mark-clean" && cmd != "force"
+    let migrations: Vec<Migration> = if needs_files {
+        let dir: str = effective_dir(cfg, flags)
+        try {
+            load_dir(dir)?
+        } catch {
+            e => return err_out(e.message(), flags.json),
+        }
+    } else {
+        Vec.new<Migration>()
+    }
+
+    let opts: Options = effective_options(cfg, flags)
+    dispatch_with_url(db_url, cmd, migrations.view_of(), opts, flags)
+}
+
+/// CLI entrypoint (`tofu.main`).
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let out: CliOutcome = run_cli(args)
+        if out.stdout.len() > 0u64 {
+            let bs: [u8] = out.stdout
+            let _ = (try std.sys.Stdio.write_out(bs)).ok()
+        }
+        if out.stderr.len() > 0u64 {
+            let bs: [u8] = out.stderr
+            let _ = (try std.sys.Stdio.write_err_bytes(bs)).ok()
+        }
+        out.code
+    }
+}

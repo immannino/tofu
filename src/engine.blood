@@ -1,0 +1,834 @@
+/// Database-agnostic SQL schema migration engine running on any `needs { sql.Db }` layer.
+namespace tofu;
+
+@derive(sql.Row)
+priv struct HistoryRow {
+    pub version: i64,
+    pub name: str,
+    pub checksum: str,
+    pub applied_at_ms: i64,
+    pub execution_ms: i64,
+    pub dirty: i64,
+}
+
+priv fn now_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+priv fn resolve_owner(opts: Options) -> str needs { std.sys.Clock } {
+    if opts.owner.trim().len() > 0u64 {
+        opts.owner.clone()
+    } else {
+        "tofu-${std.time.wall_ns()}"
+    }
+}
+
+priv fn clone_sorted_migrations(migrations: [Migration]) -> Vec<Migration> fails { Error } {
+    let out: Vec<Migration> = Vec.with_capacity<Migration>(migrations.len())
+    for i in 0u64..migrations.len() {
+        out.push(migrations[i].clone())
+    }
+    sort_and_validate_migrations(mut out)?
+    out
+}
+
+/// Ensure the migration history table (`opts.table`) exists.
+pub fn ensure_history_table(opts: Options) needs { sql.Db } fails { Error } {
+    validate_table_name(opts.table, "table")?
+    let dialect: sql.Dialect = sql.Db.dialect()
+    let qname: str = quote_ident_for(dialect, opts.table)
+    let ddl: str = match dialect {
+        sql.Dialect.Sqlite =>
+            "CREATE TABLE IF NOT EXISTS ${qname} (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_ms INTEGER NOT NULL, execution_ms INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)",
+        sql.Dialect.Postgres | sql.Dialect.Duckdb =>
+            "CREATE TABLE IF NOT EXISTS ${qname} (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_ms BIGINT NOT NULL, execution_ms BIGINT NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)",
+        sql.Dialect.Mysql =>
+            "CREATE TABLE IF NOT EXISTS ${qname} (version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, checksum VARCHAR(128) NOT NULL, applied_at_ms BIGINT NOT NULL, execution_ms BIGINT NOT NULL, dirty INT NOT NULL DEFAULT 0)",
+    }
+    try {
+        let _ = sql.exec(ddl, [])?
+    } catch {
+        err => fail Error.Sql { err, context: "creating history table '${opts.table}'" },
+    }
+}
+
+/// Read applied history rows without creating or mutating tables.
+/// Missing history table is treated as an empty history.
+priv fn read_history_readonly(opts: Options) -> Vec<HistoryRow> needs { sql.Db } fails { Error } {
+    validate_table_name(opts.table, "table")?
+    try {
+        sql"SELECT version, name, checksum, applied_at_ms, execution_ms, dirty FROM ${sql.ident(opts.table)} ORDER BY version ASC".query_as<HistoryRow>()?
+    } catch {
+        sql.Error.NotFound | sql.Error.Usage | sql.Error.Syntax { .. } => Vec.new<HistoryRow>(),
+        err => fail Error.Sql { err, context: "reading history table '${opts.table}'" },
+    }
+}
+
+priv fn find_dirty(history: [HistoryRow]) -> Option<(i64, str)> {
+    for i in 0u64..history.len() {
+        if history[i].dirty != 0i64 {
+            return .Some((history[i].version, history[i].name.clone()))
+        }
+    }
+    .None
+}
+
+priv fn latest_applied_version(history: [HistoryRow]) -> (bool, i64) {
+    let has_any: bool = false
+    let max_ver: i64 = 0i64
+    for i in 0u64..history.len() {
+        if history[i].dirty == 0i64 {
+            if !has_any || history[i].version > max_ver {
+                has_any = true
+                max_ver = history[i].version
+            }
+        }
+    }
+    (has_any, max_ver)
+}
+
+priv fn highest_history_version(history: [HistoryRow]) -> (bool, i64) {
+    let has_any: bool = false
+    let max_ver: i64 = 0i64
+    for i in 0u64..history.len() {
+        if !has_any || history[i].version > max_ver {
+            has_any = true
+            max_ver = history[i].version
+        }
+    }
+    (has_any, max_ver)
+}
+
+priv fn lookup_history_idx(history: [HistoryRow], version: i64) -> Option<u64> {
+    for i in 0u64..history.len() {
+        if history[i].version == version {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn lookup_migration_idx(migrations: [Migration], version: i64) -> Option<u64> {
+    for i in 0u64..migrations.len() {
+        if migrations[i].version == version {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn validate_stmts_for_tx(stmts: [str], no_tx: bool, dialect: sql.Dialect, m: Migration) fails { Error } {
+    if no_tx { return }
+    for i in 0u64..stmts.len() {
+        if detect_tx_control(stmts[i], dialect) is .Some(kw) {
+            fail Error.InvalidMigration {
+                file: if m.source.len() > 0u64 { m.source.clone() } else { m.name.clone() },
+                message: "statement begins with transaction control '${kw}' inside a transactional migration (add `-- +tofu NO TRANSACTION` if intended)",
+            }
+        }
+    }
+}
+
+/// Inspect migration status across `migrations` and database history (read-only).
+pub fn status(migrations: [Migration], opts: Options) -> StatusReport needs { sql.Db } fails { Error } {
+    let sorted: Vec<Migration> = clone_sorted_migrations(migrations)?
+    let dialect: sql.Dialect = sql.Db.dialect()
+    let history: Vec<HistoryRow> = read_history_readonly(opts)?
+    let lock: LockInfo = lock_status(opts)?
+
+    let (has_applied, max_applied): (bool, i64) = highest_history_version(history.view_of())
+    let (_, current_version): (bool, i64) = latest_applied_version(history.view_of())
+
+    // Merge sorted migrations and sorted history rows by version ascending.
+    let entries: Vec<MigrationStatusEntry> = Vec.with_capacity<MigrationStatusEntry>(sorted.len() + history.len())
+    let applied_count: u64 = 0u64
+    let pending_count: u64 = 0u64
+    let dirty_count: u64 = 0u64
+    let mismatch_count: u64 = 0u64
+    let missing_count: u64 = 0u64
+    let out_of_order_count: u64 = 0u64
+
+    let mi: u64 = 0u64
+    let hi: u64 = 0u64
+    while mi < sorted.len() || hi < history.len() {
+        let take_m: bool = if mi < sorted.len() && hi < history.len() {
+            sorted[mi].version <= history[hi].version
+        } else {
+            mi < sorted.len()
+        }
+        let take_h: bool = if mi < sorted.len() && hi < history.len() {
+            history[hi].version <= sorted[mi].version
+        } else {
+            hi < history.len()
+        }
+
+        if take_m && take_h {
+            let m = sorted[mi]
+            let h = history[hi]
+            let expected: str = m.checksum()
+            let state: MigrationState = if h.dirty != 0i64 {
+                dirty_count += 1u64
+                .Dirty
+            } else if opts.verify_checksums && h.checksum != expected && h.checksum != "forced" {
+                mismatch_count += 1u64
+                .ChecksumMismatch
+            } else {
+                applied_count += 1u64
+                .Applied
+            }
+            entries.push(MigrationStatusEntry {
+                version: m.version,
+                name: m.name.clone(),
+                state,
+                checksum: expected,
+                applied_checksum: h.checksum.clone(),
+                applied_at_ms: h.applied_at_ms,
+                execution_ms: h.execution_ms,
+                no_tx: m.no_tx,
+                has_down: m.has_down(),
+            })
+            mi += 1u64
+            hi += 1u64
+        } else if take_m {
+            let m = sorted[mi]
+            let state: MigrationState = if has_applied && m.version < max_applied {
+                out_of_order_count += 1u64
+                .OutOfOrder
+            } else {
+                pending_count += 1u64
+                .Pending
+            }
+            entries.push(MigrationStatusEntry {
+                version: m.version,
+                name: m.name.clone(),
+                state,
+                checksum: m.checksum(),
+                applied_checksum: "",
+                applied_at_ms: 0i64,
+                execution_ms: 0i64,
+                no_tx: m.no_tx,
+                has_down: m.has_down(),
+            })
+            mi += 1u64
+        } else {
+            let h = history[hi]
+            let state: MigrationState = if h.dirty != 0i64 {
+                dirty_count += 1u64
+                .Dirty
+            } else {
+                missing_count += 1u64
+                .MissingOnDisk
+            }
+            entries.push(MigrationStatusEntry {
+                version: h.version,
+                name: h.name.clone(),
+                state,
+                checksum: "",
+                applied_checksum: h.checksum.clone(),
+                applied_at_ms: h.applied_at_ms,
+                execution_ms: h.execution_ms,
+                no_tx: false,
+                has_down: false,
+            })
+            hi += 1u64
+        }
+    }
+
+    StatusReport {
+        dialect: dialect_name(dialect),
+        table: opts.table.clone(),
+        current_version,
+        applied_count,
+        pending_count,
+        dirty_count,
+        mismatch_count,
+        missing_count,
+        out_of_order_count,
+        locked: lock.locked,
+        lock_owner: lock.owner,
+        entries,
+    }
+}
+
+/// Preview which upward migrations would run without modifying the database.
+pub fn plan_up(migrations: [Migration], opts: Options) -> PlanReport needs { sql.Db } fails { Error } {
+    let sorted: Vec<Migration> = clone_sorted_migrations(migrations)?
+    let dialect: sql.Dialect = sql.Db.dialect()
+    let history: Vec<HistoryRow> = read_history_readonly(opts)?
+    build_up_plan(sorted.view_of(), history.view_of(), dialect, opts)?
+}
+
+priv fn build_up_plan(
+    sorted: [Migration],
+    history: [HistoryRow],
+    dialect: sql.Dialect,
+    opts: Options,
+) -> PlanReport fails { Error } {
+    if find_dirty(history) is .Some((ver, name)) {
+        fail Error.DirtyState { version: ver, name }
+    }
+
+    // Verify checksums of already-applied migrations first.
+    if opts.verify_checksums {
+        for i in 0u64..sorted.len() {
+            let m = sorted[i]
+            if lookup_history_idx(history, m.version) is .Some(hidx) {
+                let expected: str = m.checksum()
+                let actual: str = history[hidx].checksum.clone()
+                if actual != expected && actual != "forced" {
+                    fail Error.ChecksumMismatch {
+                        version: m.version,
+                        name: m.name.clone(),
+                        expected,
+                        actual,
+                    }
+                }
+            }
+        }
+    }
+
+    let (has_applied, max_applied): (bool, i64) = highest_history_version(history)
+    let steps: Vec<PlannedStep> = Vec.new<PlannedStep>()
+    for i in 0u64..sorted.len() {
+        let m = sorted[i]
+        if lookup_history_idx(history, m.version) is .Some(_) {
+            continue
+        }
+        if opts.target_version is .Some(target) && m.version > target {
+            continue
+        }
+        if !opts.allow_out_of_order && has_applied && m.version < max_applied {
+            fail Error.OutOfOrder {
+                version: m.version,
+                latest_applied: max_applied,
+            }
+        }
+        if opts.max_steps is .Some(limit) && steps.len() >= limit {
+            break
+        }
+        let stmts: Vec<str> = split_statements(m.up, dialect)?
+        if stmts.len() == 0u64 {
+            fail Error.InvalidMigration {
+                file: if m.source.len() > 0u64 { m.source.clone() } else { m.name.clone() },
+                message: "migration ${m.version} (${m.name}) has no executable SQL statements in Up",
+            }
+        }
+        validate_stmts_for_tx(stmts.view_of(), m.no_tx, dialect, m)?
+        steps.push(PlannedStep {
+            version: m.version,
+            name: m.name.clone(),
+            direction: .Up,
+            no_tx: m.no_tx,
+            statements: stmts,
+            checksum: m.checksum(),
+        })
+    }
+
+    PlanReport {
+        dialect: dialect_name(dialect),
+        direction: .Up,
+        steps,
+    }
+}
+
+/// Preview which downward migrations would run without modifying the database.
+/// If neither `target_version` nor `max_steps` is set, plans a 1-step rollback.
+pub fn plan_down(migrations: [Migration], opts: Options) -> PlanReport needs { sql.Db } fails { Error } {
+    let sorted: Vec<Migration> = clone_sorted_migrations(migrations)?
+    let dialect: sql.Dialect = sql.Db.dialect()
+    let history: Vec<HistoryRow> = read_history_readonly(opts)?
+    build_down_plan(sorted.view_of(), history.view_of(), dialect, opts)?
+}
+
+priv fn build_down_plan(
+    sorted: [Migration],
+    history: [HistoryRow],
+    dialect: sql.Dialect,
+    opts: Options,
+) -> PlanReport fails { Error } {
+    if find_dirty(history) is .Some((ver, name)) {
+        fail Error.DirtyState { version: ver, name }
+    }
+
+    let effective_limit: Option<u64> = match opts.max_steps {
+        .Some(n) => .Some(n),
+        .None => match opts.target_version {
+            .Some(_) => .None,
+            .None => .Some(1u64),
+        },
+    }
+
+    let steps: Vec<PlannedStep> = Vec.new<PlannedStep>()
+    let idx: u64 = history.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if effective_limit is .Some(limit) && steps.len() >= limit {
+            break
+        }
+        let h = history[idx]
+        if opts.target_version is .Some(target) && h.version <= target {
+            break
+        }
+        let .Some(midx) = lookup_migration_idx(sorted, h.version) else {
+            fail Error.MissingDown { version: h.version, name: h.name.clone() }
+        }
+        let m = sorted[midx]
+        if !m.has_down() {
+            fail Error.MissingDown { version: m.version, name: m.name.clone() }
+        }
+        let stmts: Vec<str> = split_statements(m.down, dialect)?
+        if stmts.len() == 0u64 {
+            fail Error.MissingDown { version: m.version, name: m.name.clone() }
+        }
+        validate_stmts_for_tx(stmts.view_of(), m.no_tx, dialect, m)?
+        steps.push(PlannedStep {
+            version: m.version,
+            name: m.name.clone(),
+            direction: .Down,
+            no_tx: m.no_tx,
+            statements: stmts,
+            checksum: m.checksum(),
+        })
+    }
+
+    PlanReport {
+        dialect: dialect_name(dialect),
+        direction: .Down,
+        steps,
+    }
+}
+
+priv fn execute_up_step(step: PlannedStep, opts: Options) -> AppliedStep needs { sql.Db, std.sys.Clock } fails { Error } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let applied_at: i64 = now_wall_ms()
+    let ver: i64 = step.version
+    let name: str = step.name.clone()
+    let checksum: str = step.checksum.clone()
+    let tbl: str = opts.table.clone()
+
+    if !step.no_tx {
+        try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                for i in 0u64..step.statements.len() {
+                    let _ = sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, step.statements[i], [], 0u64)?
+                }
+                let elapsed: i64 = timer.elapsed_ms().to_i64()
+                let _ = tx.exec(
+                    sql"INSERT INTO ${sql.ident(tbl)} (version, name, checksum, applied_at_ms, execution_ms, dirty) VALUES ($ver, $name, $checksum, $applied_at, $elapsed, ${0i64})"
+                )?
+            })?
+        } catch {
+            err => fail Error.Sql { err, context: "applying migration ${ver} (${name})" },
+        }
+    } else {
+        // Non-transactional: mark dirty first so partial failure is visible and blocks future runs.
+        try {
+            let _ = sql"INSERT INTO ${sql.ident(tbl)} (version, name, checksum, applied_at_ms, execution_ms, dirty) VALUES ($ver, $name, $checksum, $applied_at, ${0i64}, ${1i64})".exec()?
+        } catch {
+            err => fail Error.Sql { err, context: "recording dirty state for migration ${ver} (${name})" },
+        }
+        for i in 0u64..step.statements.len() {
+            try {
+                let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, step.statements[i], [], 0u64)?
+            } catch {
+                err => fail Error.Sql { err, context: "applying non-tx migration ${ver} (${name}) statement ${i + 1u64}" },
+            }
+        }
+        let elapsed_final: i64 = timer.elapsed_ms().to_i64()
+        try {
+            let _ = sql"UPDATE ${sql.ident(tbl)} SET dirty = ${0i64}, execution_ms = $elapsed_final WHERE version = $ver".exec()?
+        } catch {
+            err => fail Error.Sql { err, context: "marking migration ${ver} (${name}) clean" },
+        }
+    }
+
+    AppliedStep {
+        version: step.version,
+        name: step.name.clone(),
+        direction: .Up,
+        no_tx: step.no_tx,
+        statements_run: step.statements.len(),
+        execution_ms: timer.elapsed_ms().to_i64(),
+    }
+}
+
+priv fn execute_down_step(step: PlannedStep, opts: Options) -> AppliedStep needs { sql.Db, std.sys.Clock } fails { Error } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let ver: i64 = step.version
+    let name: str = step.name.clone()
+    let tbl: str = opts.table.clone()
+
+    if !step.no_tx {
+        try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                for i in 0u64..step.statements.len() {
+                    let _ = sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, step.statements[i], [], 0u64)?
+                }
+                let _ = tx.exec(sql"DELETE FROM ${sql.ident(tbl)} WHERE version = $ver")?
+            })?
+        } catch {
+            err => fail Error.Sql { err, context: "rolling back migration ${ver} (${name})" },
+        }
+    } else {
+        try {
+            let _ = sql"UPDATE ${sql.ident(tbl)} SET dirty = ${1i64} WHERE version = $ver".exec()?
+        } catch {
+            err => fail Error.Sql { err, context: "marking dirty state before non-tx rollback ${ver} (${name})" },
+        }
+        for i in 0u64..step.statements.len() {
+            try {
+                let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, step.statements[i], [], 0u64)?
+            } catch {
+                err => fail Error.Sql { err, context: "rolling back non-tx migration ${ver} (${name}) statement ${i + 1u64}" },
+            }
+        }
+        try {
+            let _ = sql"DELETE FROM ${sql.ident(tbl)} WHERE version = $ver".exec()?
+        } catch {
+            err => fail Error.Sql { err, context: "removing history row for rolled-back migration ${ver} (${name})" },
+        }
+    }
+
+    AppliedStep {
+        version: step.version,
+        name: step.name.clone(),
+        direction: .Down,
+        no_tx: step.no_tx,
+        statements_run: step.statements.len(),
+        execution_ms: timer.elapsed_ms().to_i64(),
+    }
+}
+
+/// Apply pending upward migrations (or preview without mutating when `opts.dry_run == true`).
+pub fn up(migrations: [Migration], opts: Options) -> RunReport needs { sql.Db, std.sys.Clock } fails { Error } {
+    let sorted: Vec<Migration> = clone_sorted_migrations(migrations)?
+    let dialect: sql.Dialect = sql.Db.dialect()
+    let pre_history: Vec<HistoryRow> = read_history_readonly(opts)?
+    let pre_plan: PlanReport = build_up_plan(sorted.view_of(), pre_history.view_of(), dialect, opts)?
+
+    if opts.dry_run {
+        let simulated: Vec<AppliedStep> = Vec.with_capacity<AppliedStep>(pre_plan.steps.len())
+        let (_, cur_ver): (bool, i64) = latest_applied_version(pre_history.view_of())
+        for i in 0u64..pre_plan.steps.len() {
+            let st = pre_plan.steps[i]
+            if st.version > cur_ver { cur_ver = st.version }
+            simulated.push(AppliedStep {
+                version: st.version,
+                name: st.name.clone(),
+                direction: .Up,
+                no_tx: st.no_tx,
+                statements_run: st.statements.len(),
+                execution_ms: 0i64,
+            })
+        }
+        return RunReport {
+            dialect: dialect_name(dialect),
+            direction: .Up,
+            dry_run: true,
+            applied: simulated,
+            current_version: cur_ver,
+        }
+    }
+
+    if pre_plan.steps.len() == 0u64 {
+        let (_, cur_ver): (bool, i64) = latest_applied_version(pre_history.view_of())
+        return RunReport {
+            dialect: dialect_name(dialect),
+            direction: .Up,
+            dry_run: false,
+            applied: Vec.new<AppliedStep>(),
+            current_version: cur_ver,
+        }
+    }
+
+    ensure_history_table(opts)?
+    let owner: str = resolve_owner(opts)
+    let locked: bool = false
+    if opts.use_lock {
+        acquire_lock(opts, now_wall_ms(), owner)?
+        locked = true
+    }
+    defer {
+        if locked {
+            let _ = (try release_lock(opts, owner)).ok()
+        }
+    }
+
+    // Re-read history under lock to guard against concurrent runners.
+    let history: Vec<HistoryRow> = read_history_readonly(opts)?
+    let plan: PlanReport = build_up_plan(sorted.view_of(), history.view_of(), dialect, opts)?
+    let applied: Vec<AppliedStep> = Vec.with_capacity<AppliedStep>(plan.steps.len())
+    for i in 0u64..plan.steps.len() {
+        applied.push(execute_up_step(plan.steps[i], opts)?)
+    }
+
+    let post_history: Vec<HistoryRow> = read_history_readonly(opts)?
+    let (_, cur_ver): (bool, i64) = latest_applied_version(post_history.view_of())
+    RunReport {
+        dialect: dialect_name(dialect),
+        direction: .Up,
+        dry_run: false,
+        applied,
+        current_version: cur_ver,
+    }
+}
+
+/// Roll back applied migrations (1 step by default, or `max_steps` / down to `target_version`).
+pub fn down(migrations: [Migration], opts: Options) -> RunReport needs { sql.Db, std.sys.Clock } fails { Error } {
+    let sorted: Vec<Migration> = clone_sorted_migrations(migrations)?
+    let dialect: sql.Dialect = sql.Db.dialect()
+    let pre_history: Vec<HistoryRow> = read_history_readonly(opts)?
+    let pre_plan: PlanReport = build_down_plan(sorted.view_of(), pre_history.view_of(), dialect, opts)?
+
+    if opts.dry_run {
+        let simulated: Vec<AppliedStep> = Vec.with_capacity<AppliedStep>(pre_plan.steps.len())
+        let removed: Set<i64> = Set.new<i64>()
+        for i in 0u64..pre_plan.steps.len() {
+            let st = pre_plan.steps[i]
+            let _ = removed.insert(st.version)
+            simulated.push(AppliedStep {
+                version: st.version,
+                name: st.name.clone(),
+                direction: .Down,
+                no_tx: st.no_tx,
+                statements_run: st.statements.len(),
+                execution_ms: 0i64,
+            })
+        }
+        let cur_ver: i64 = 0i64
+        for i in 0u64..pre_history.len() {
+            let v: i64 = pre_history[i].version
+            if !removed.contains(v) && v > cur_ver { cur_ver = v }
+        }
+        return RunReport {
+            dialect: dialect_name(dialect),
+            direction: .Down,
+            dry_run: true,
+            applied: simulated,
+            current_version: cur_ver,
+        }
+    }
+
+    if pre_plan.steps.len() == 0u64 {
+        let (_, cur_ver): (bool, i64) = latest_applied_version(pre_history.view_of())
+        return RunReport {
+            dialect: dialect_name(dialect),
+            direction: .Down,
+            dry_run: false,
+            applied: Vec.new<AppliedStep>(),
+            current_version: cur_ver,
+        }
+    }
+
+    ensure_history_table(opts)?
+    let owner: str = resolve_owner(opts)
+    let locked: bool = false
+    if opts.use_lock {
+        acquire_lock(opts, now_wall_ms(), owner)?
+        locked = true
+    }
+    defer {
+        if locked {
+            let _ = (try release_lock(opts, owner)).ok()
+        }
+    }
+
+    let history: Vec<HistoryRow> = read_history_readonly(opts)?
+    let plan: PlanReport = build_down_plan(sorted.view_of(), history.view_of(), dialect, opts)?
+    let applied: Vec<AppliedStep> = Vec.with_capacity<AppliedStep>(plan.steps.len())
+    for i in 0u64..plan.steps.len() {
+        applied.push(execute_down_step(plan.steps[i], opts)?)
+    }
+
+    let post_history: Vec<HistoryRow> = read_history_readonly(opts)?
+    let (_, cur_ver): (bool, i64) = latest_applied_version(post_history.view_of())
+    RunReport {
+        dialect: dialect_name(dialect),
+        direction: .Down,
+        dry_run: false,
+        applied,
+        current_version: cur_ver,
+    }
+}
+
+/// Roll back the single most recently applied migration and immediately re-apply it.
+pub fn redo(migrations: [Migration], opts: Options) -> RunReport needs { sql.Db, std.sys.Clock } fails { Error } {
+    let sorted: Vec<Migration> = clone_sorted_migrations(migrations)?
+    let dialect: sql.Dialect = sql.Db.dialect()
+
+    ensure_history_table(opts)?
+    let owner: str = resolve_owner(opts)
+    let locked: bool = false
+    if opts.use_lock {
+        acquire_lock(opts, now_wall_ms(), owner)?
+        locked = true
+    }
+    defer {
+        if locked {
+            let _ = (try release_lock(opts, owner)).ok()
+        }
+    }
+
+    let history: Vec<HistoryRow> = read_history_readonly(opts)?
+    let down_opts: Options = Options {
+        table: opts.table.clone(),
+        lock_table: opts.lock_table.clone(),
+        use_lock: false,
+        lock_ttl_ms: opts.lock_ttl_ms,
+        owner: owner.clone(),
+        target_version: .None,
+        max_steps: .Some(1u64),
+        allow_out_of_order: true,
+        dry_run: false,
+        verify_checksums: opts.verify_checksums,
+    }
+    let down_plan: PlanReport = build_down_plan(sorted.view_of(), history.view_of(), dialect, down_opts)?
+    if down_plan.steps.len() == 0u64 {
+        return RunReport {
+            dialect: dialect_name(dialect),
+            direction: .Up,
+            dry_run: false,
+            applied: Vec.new<AppliedStep>(),
+            current_version: 0i64,
+        }
+    }
+
+    let target_ver: i64 = down_plan.steps[0].version
+    let .Some(midx) = lookup_migration_idx(sorted.view_of(), target_ver) else {
+        fail Error.MissingDown { version: target_ver, name: down_plan.steps[0].name.clone() }
+    }
+    let target_m: Migration = sorted[midx].clone()
+    let up_stmts: Vec<str> = split_statements(target_m.up, dialect)?
+    if up_stmts.len() == 0u64 {
+        fail Error.InvalidMigration {
+            file: if target_m.source.len() > 0u64 { target_m.source.clone() } else { target_m.name.clone() },
+            message: "migration ${target_m.version} has no executable SQL statements in Up",
+        }
+    }
+    validate_stmts_for_tx(up_stmts.view_of(), target_m.no_tx, dialect, target_m)?
+    let up_step: PlannedStep = PlannedStep {
+        version: target_m.version,
+        name: target_m.name.clone(),
+        direction: .Up,
+        no_tx: target_m.no_tx,
+        statements: up_stmts,
+        checksum: target_m.checksum(),
+    }
+
+    let steps_run: Vec<AppliedStep> = Vec.with_capacity<AppliedStep>(2u64)
+    steps_run.push(execute_down_step(down_plan.steps[0], opts)?)
+    steps_run.push(execute_up_step(up_step, opts)?)
+
+    let post_history: Vec<HistoryRow> = read_history_readonly(opts)?
+    let (_, cur_ver): (bool, i64) = latest_applied_version(post_history.view_of())
+    RunReport {
+        dialect: dialect_name(dialect),
+        direction: .Up,
+        dry_run: false,
+        applied: steps_run,
+        current_version: cur_ver,
+    }
+}
+
+/// Read-only integrity check of database migration history against `migrations`.
+pub fn verify(migrations: [Migration], opts: Options) -> VerifyReport needs { sql.Db } fails { Error } {
+    let st: StatusReport = status(migrations, opts)?
+    let issues: Vec<VerifyIssue> = Vec.new<VerifyIssue>()
+    let checked: u64 = 0u64
+    for i in 0u64..st.entries.len() {
+        let e = st.entries[i]
+        match e.state {
+            .Applied => { checked += 1u64 },
+            .Pending => {},
+            .Dirty => {
+                checked += 1u64
+                issues.push(VerifyIssue {
+                    code: "DIRTY",
+                    version: e.version,
+                    name: e.name.clone(),
+                    message: "migration ${e.version} (${e.name}) is marked dirty",
+                })
+            },
+            .ChecksumMismatch => {
+                checked += 1u64
+                issues.push(VerifyIssue {
+                    code: "CHECKSUM_MISMATCH",
+                    version: e.version,
+                    name: e.name.clone(),
+                    message: "migration ${e.version} (${e.name}) checksum differs: expected ${e.checksum}, database has ${e.applied_checksum}",
+                })
+            },
+            .MissingOnDisk => {
+                checked += 1u64
+                issues.push(VerifyIssue {
+                    code: "MISSING_ON_DISK",
+                    version: e.version,
+                    name: e.name.clone(),
+                    message: "applied migration ${e.version} (${e.name}) is missing from migration sources",
+                })
+            },
+            .OutOfOrder => {
+                issues.push(VerifyIssue {
+                    code: "OUT_OF_ORDER",
+                    version: e.version,
+                    name: e.name.clone(),
+                    message: "unapplied migration ${e.version} (${e.name}) is older than current version ${st.current_version}",
+                })
+            },
+        }
+    }
+    VerifyReport {
+        ok: issues.len() == 0u64,
+        dialect: st.dialect,
+        checked,
+        issues,
+    }
+}
+
+/// Clear the `dirty` flag on a recorded migration version after manual operator inspection.
+/// Returns `true` if a matching row was updated.
+pub fn mark_clean(version: i64, opts: Options) -> bool needs { sql.Db } fails { Error } {
+    if version <= 0i64 {
+        fail Error.InvalidOption { message: "version must be a positive integer" }
+    }
+    ensure_history_table(opts)?
+    let updated: i64 = try {
+        sql"UPDATE ${sql.ident(opts.table)} SET dirty = ${0i64} WHERE version = $version".exec()?
+    } catch {
+        err => fail Error.Sql { err, context: "marking version ${version} clean" },
+    }
+    updated > 0i64
+}
+
+/// Force the recorded database migration version cleanly (recovery tool).
+/// - `version == 0`: clears all rows from the history table.
+/// - `version > 0`: removes history rows above `version`, clears `dirty` on `version`, or inserts a clean `"forced"` record if absent.
+pub fn force_version(version: i64, opts: Options) needs { sql.Db, std.sys.Clock } fails { Error } {
+    if version < 0i64 {
+        fail Error.InvalidOption { message: "force version must be >= 0" }
+    }
+    ensure_history_table(opts)?
+    let tbl: str = opts.table.clone()
+    let now_ms: i64 = now_wall_ms()
+    if version == 0i64 {
+        try {
+            let _ = sql"DELETE FROM ${sql.ident(tbl)}".exec()?
+        } catch {
+            err => fail Error.Sql { err, context: "clearing history table '${tbl}'" },
+        }
+        return
+    }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql"DELETE FROM ${sql.ident(tbl)} WHERE version > $version")?
+            let updated: i64 = tx.exec(sql"UPDATE ${sql.ident(tbl)} SET dirty = ${0i64} WHERE version = $version")?
+            if updated == 0i64 {
+                let _ = tx.exec(
+                    sql"INSERT INTO ${sql.ident(tbl)} (version, name, checksum, applied_at_ms, execution_ms, dirty) VALUES ($version, ${"forced"}, ${"forced"}, $now_ms, ${0i64}, ${0i64})"
+                )?
+            }
+        })?
+    } catch {
+        err => fail Error.Sql { err, context: "forcing version ${version} in '${tbl}'" },
+    }
+}

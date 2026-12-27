@@ -1,0 +1,31 @@
+{
+  "name": "tofu",
+  "version": "0.1.0",
+  "description": "tofu (鹅血 / E Xie — goose blood tofu, an homage to pressly/goose): database-agnostic SQL schema migration library, CLI runner, offline linter, and zero-FS Blood embedder for any sql.Db layer.",
+  "repository": "https://github.com/immannino/tofu",
+  "license": "MIT",
+  "blood_toolchain": "0.0.25",
+  "pure_blood": true,
+  "ffi": false,
+  "keywords": [
+    "sql",
+    "migrations",
+    "schema",
+    "database",
+    "sqlite",
+    "postgres",
+    "duckdb",
+    "linter",
+    "cli",
+    "embed"
+  ],
+  "capabilities": [
+    "Clock",
+    "Env",
+    "Fs",
+    "Net",
+    "Random",
+    "Stdio"
+  ],
+  "entry": "tofu.main"
+}

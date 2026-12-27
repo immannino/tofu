@@ -1,0 +1,325 @@
+/// End-to-end migration engine, locking, recovery, and multi-dialect Recorder tests.
+namespace tofu;
+
+priv fn sample_migrations() -> Vec<Migration> {
+    [
+        Migration {
+            version: 1i64,
+            name: "create_users",
+            up: "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE); INSERT INTO users(id, email) VALUES (1, 'ada@example.com');",
+            down: "DROP TABLE users;",
+            no_tx: false,
+            source: "0001_create_users.sql",
+        },
+        Migration {
+            version: 2i64,
+            name: "create_posts",
+            up: "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL);",
+            down: "DROP TABLE posts;",
+            no_tx: false,
+            source: "0002_create_posts.sql",
+        },
+        Migration {
+            version: 3i64,
+            name: "add_posts_index",
+            up: "CREATE INDEX idx_posts_user_id ON posts(user_id);",
+            down: "DROP INDEX idx_posts_user_id;",
+            no_tx: true,
+            source: "0003_add_posts_index.sql",
+        },
+    ]
+}
+
+test "engine full lifecycle on sql.sqlite.Memory: status, plan, dry_run, up, verify, down, redo" {
+    let ms: Vec<Migration> = sample_migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        // Brand-new DB: status and plan are strictly read-only (work even under sql.ReadOnly!).
+        provide { sql.ReadOnly } {
+            let st0: StatusReport = status(ms.view_of(), Options {})?
+            assert st0.dialect == "sqlite"
+            assert st0.current_version == 0i64
+            assert st0.applied_count == 0u64
+            assert st0.pending_count == 3u64
+            assert !st0.locked
+
+            let p0: PlanReport = plan_up(ms.view_of(), Options {})?
+            assert p0.steps.len() == 3u64
+            assert p0.steps[0].statements.len() == 2u64
+            assert p0.steps[2].no_tx
+        }
+
+        // Dry-run does not mutate DB.
+        let dry: RunReport = up(ms.view_of(), Options { dry_run: true })?
+        assert dry.dry_run
+        assert dry.applied.len() == 3u64
+        assert dry.current_version == 3i64
+        let st_after_dry: StatusReport = status(ms.view_of(), Options {})?
+        assert st_after_dry.applied_count == 0u64
+
+        // Stepwise up (max_steps = 1).
+        let r1: RunReport = up(ms.view_of(), Options { max_steps: .Some(1u64) })?
+        assert r1.applied.len() == 1u64
+        assert r1.current_version == 1i64
+        let user_cnt: i64 = sql"SELECT count(*) FROM users".scalar<i64>()?
+        assert user_cnt == 1i64
+
+        // Target version up (--to 2).
+        let r2: RunReport = up(ms.view_of(), Options { target_version: .Some(2i64) })?
+        assert r2.applied.len() == 1u64
+        assert r2.applied[0].version == 2i64
+        assert r2.current_version == 2i64
+
+        // Remaining migration (version 3, no_tx = true).
+        let r3: RunReport = up(ms.view_of(), Options {})?
+        assert r3.applied.len() == 1u64
+        assert r3.applied[0].version == 3i64
+        assert r3.applied[0].no_tx
+        assert r3.current_version == 3i64
+
+        // Verify passes cleanly and lock was released.
+        let vr: VerifyReport = verify(ms.view_of(), Options {})?
+        assert vr.ok
+        assert vr.checked == 3u64
+        assert vr.issues.len() == 0u64
+        let lock_after: LockInfo = lock_status(Options {})?
+        assert !lock_after.locked
+
+        // JSON serialization roundtrip on reports.
+        let encoded_st: str = std.json.encode<StatusReport>(status(ms.view_of(), Options {})?)
+        let decoded_st: StatusReport = std.json.decode<StatusReport>(encoded_st)?
+        assert decoded_st.current_version == 3i64
+        assert decoded_st.applied_count == 3u64
+
+        // Plan down (default 1 step).
+        let pd: PlanReport = plan_down(ms.view_of(), Options {})?
+        assert pd.steps.len() == 1u64
+        assert pd.steps[0].version == 3i64
+
+        // Down 1 step (drops index, version back to 2).
+        let d1: RunReport = down(ms.view_of(), Options {})?
+        assert d1.applied.len() == 1u64
+        assert d1.applied[0].version == 3i64
+        assert d1.current_version == 2i64
+
+        // Redo rolls back v2 and re-applies v2.
+        let rd: RunReport = redo(ms.view_of(), Options {})?
+        assert rd.applied.len() == 2u64
+        assert rd.applied[0].direction is .Down
+        assert rd.applied[0].version == 2i64
+        assert rd.applied[1].direction is .Up
+        assert rd.applied[1].version == 2i64
+        assert rd.current_version == 2i64
+
+        // Down to target_version 0 rolls back all remaining migrations.
+        let d_all: RunReport = down(ms.view_of(), Options { target_version: .Some(0i64) })?
+        assert d_all.applied.len() == 2u64
+        assert d_all.current_version == 0i64
+    }
+}
+
+test "engine detects checksum mismatch, missing-on-disk, and out-of-order migrations" {
+    let ms: Vec<Migration> = sample_migrations()
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        // Apply v1 and v3 (leaving v2 absent initially).
+        let subset: Vec<Migration> = [ms[0].clone(), ms[2].clone()]
+        // Create posts table inside v3's up? Instead use standalone independent migrations.
+        let m1: Migration = Migration {
+            version: 1i64,
+            name: "first",
+            up: "CREATE TABLE t1 (id INTEGER PRIMARY KEY);",
+            down: "DROP TABLE t1;",
+        }
+        let m3: Migration = Migration {
+            version: 3i64,
+            name: "third",
+            up: "CREATE TABLE t3 (id INTEGER PRIMARY KEY);",
+            down: "DROP TABLE t3;",
+        }
+        let _ = subset.len()
+        let _ = up([m1.clone(), m3.clone()], Options {})?
+
+        // Tamper with m1's Up SQL -> checksum mismatch!
+        let m1_tampered: Migration = Migration {
+            version: 1i64,
+            name: "first",
+            up: "CREATE TABLE t1 (id INTEGER PRIMARY KEY, extra TEXT);",
+            down: "DROP TABLE t1;",
+        }
+        let st_bad: StatusReport = status([m1_tampered.clone(), m3.clone()], Options {})?
+        assert st_bad.mismatch_count == 1u64
+        let v_bad: VerifyReport = verify([m1_tampered.clone(), m3.clone()], Options {})?
+        assert !v_bad.ok
+        assert v_bad.issues[0].code == "CHECKSUM_MISMATCH"
+        let res_bad = try up([m1_tampered, m3.clone()], Options {})
+        assert res_bad is .Err(Error.ChecksumMismatch { version: 1i64, .. })
+
+        // Missing on disk (omit m3).
+        let st_missing: StatusReport = status([m1.clone()], Options {})?
+        assert st_missing.missing_count == 1u64
+        let v_missing: VerifyReport = verify([m1.clone()], Options {})?
+        assert !v_missing.ok
+        assert v_missing.issues[0].code == "MISSING_ON_DISK"
+
+        // Out-of-order insertion of v2 (between applied v1 and v3).
+        let m2: Migration = Migration {
+            version: 2i64,
+            name: "second",
+            up: "CREATE TABLE t2 (id INTEGER PRIMARY KEY);",
+            down: "DROP TABLE t2;",
+        }
+        let st_ooo: StatusReport = status([m1.clone(), m2.clone(), m3.clone()], Options {})?
+        assert st_ooo.out_of_order_count == 1u64
+        let res_ooo = try up([m1.clone(), m2.clone(), m3.clone()], Options {})
+        assert res_ooo is .Err(Error.OutOfOrder { version: 2i64, latest_applied: 3i64 })
+
+        // Opt-in allow_out_of_order applies v2 cleanly!
+        let r_ooo: RunReport = up([m1.clone(), m2.clone(), m3.clone()], Options { allow_out_of_order: true })?
+        assert r_ooo.applied.len() == 1u64
+        assert r_ooo.applied[0].version == 2i64
+        let vr_ok: VerifyReport = verify([m1, m2, m3], Options {})?
+        assert vr_ok.ok
+    }
+}
+
+test "engine transactional rollback vs non-tx dirty state and recovery" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        // Transactional migration fails on statement 2 -> statement 1 rolls back atomically!
+        let bad_tx: Migration = Migration {
+            version: 1i64,
+            name: "bad_tx",
+            up: "CREATE TABLE ephemeral (id INTEGER PRIMARY KEY); INSERT INTO nonexistent_table VALUES (1);",
+            down: "DROP TABLE ephemeral;",
+            no_tx: false,
+        }
+        assert (try up([bad_tx], Options {})).is_err()
+        let st_clean: StatusReport = status([], Options {})?
+        assert st_clean.dirty_count == 0u64
+        assert st_clean.applied_count == 0u64
+
+        // Non-transactional migration fails on statement 2 -> marks version dirty and blocks further runs!
+        let bad_notx: Migration = Migration {
+            version: 1i64,
+            name: "bad_notx",
+            up: "CREATE TABLE partial_tbl (id INTEGER PRIMARY KEY); INSERT INTO nonexistent_table VALUES (1);",
+            down: "DROP TABLE partial_tbl;",
+            no_tx: true,
+        }
+        assert (try up([bad_notx.clone()], Options {})).is_err()
+
+        let st_dirty: StatusReport = status([bad_notx.clone()], Options {})?
+        assert st_dirty.dirty_count == 1u64
+        assert st_dirty.entries[0].state is .Dirty
+
+        let vr_dirty: VerifyReport = verify([bad_notx.clone()], Options {})?
+        assert !vr_dirty.ok
+        assert vr_dirty.issues[0].code == "DIRTY"
+
+        // Further up/down are blocked by DirtyState.
+        let blocked = try up([bad_notx.clone()], Options {})
+        assert blocked is .Err(Error.DirtyState { version: 1i64, .. })
+
+        // Recover with mark_clean.
+        assert mark_clean(1i64, Options {})?
+        let st_recovered: StatusReport = status([bad_notx.clone()], Options {})?
+        assert st_recovered.dirty_count == 0u64
+        assert st_recovered.applied_count == 1u64
+
+        // Force version 0 resets history table cleanly.
+        force_version(0i64, Options {})?
+        let st_zero: StatusReport = status([bad_notx], Options {})?
+        assert st_zero.applied_count == 0u64
+        assert st_zero.current_version == 0i64
+    }
+}
+
+test "engine down fails cleanly when Down SQL is missing" {
+    let m: Migration = Migration {
+        version: 1i64,
+        name: "forward_only",
+        up: "CREATE TABLE fwd (id INTEGER PRIMARY KEY);",
+        down: "",
+    }
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = up([m.clone()], Options {})?
+        let res = try down([m], Options {})
+        assert res is .Err(Error.MissingDown { version: 1i64, .. })
+    }
+}
+
+test "portable lock contention, stale lock reclamation, and force_unlock" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let opts: Options = Options { lock_ttl_ms: 10_000i64 }
+        acquire_lock(opts, 1_000i64, "worker-a")?
+
+        let info: LockInfo = lock_status(opts)?
+        assert info.locked
+        assert info.owner == "worker-a"
+
+        // Contending worker before TTL is rejected with LockHeld.
+        let held = try acquire_lock(opts, 5_000i64, "worker-b")
+        assert held is .Err(Error.LockHeld { .. })
+
+        // After TTL expires (1_000 + 10_000 <= 12_000), worker-b reclaims the stale lock.
+        acquire_lock(opts, 12_000i64, "worker-b")?
+        let info2: LockInfo = lock_status(opts)?
+        assert info2.locked
+        assert info2.owner == "worker-b"
+
+        // force_unlock clears lock cleanly.
+        assert force_unlock(opts)?
+        assert !force_unlock(opts)?
+        assert !lock_status(opts)?.locked
+    }
+}
+
+test "engine is dialect-agnostic on sql.Recorder for Postgres, DuckDB, and MySQL" {
+    let m: Migration = Migration {
+        version: 1i64,
+        name: "init_pg",
+        up: "CREATE TABLE items (id BIGINT PRIMARY KEY);",
+        down: "DROP TABLE items;",
+    }
+    provide { std.sys.Clock.Fixed, sql.Recorder(sql.Dialect.Postgres) } {
+        let r: RunReport = up([m.clone()], Options { use_lock: false })?
+        assert r.dialect == "postgres"
+        assert r.applied.len() == 1u64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        let saw_bigint_ddl: bool = false
+        let saw_dollar_insert: bool = false
+        for i in 0u64..calls.len() {
+            match calls[i] {
+                sql.RecordedCall.Exec { sql: s, .. } => {
+                    if s.contains("BIGINT PRIMARY KEY") { saw_bigint_ddl = true }
+                },
+                sql.RecordedCall.TxExec { sql: s, .. } => {
+                    if s.contains("INSERT INTO \"tofu_migrations\"") && s.contains("$1") {
+                        saw_dollar_insert = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        assert saw_bigint_ddl
+        assert saw_dollar_insert
+    }
+
+    provide { std.sys.Clock.Fixed, sql.Recorder(sql.Dialect.Duckdb) } {
+        let r: RunReport = up([m.clone()], Options { use_lock: false })?
+        assert r.dialect == "duckdb"
+        assert r.applied.len() == 1u64
+    }
+
+    provide { std.sys.Clock.Fixed, sql.Recorder(sql.Dialect.Mysql) } {
+        let r: RunReport = up([m], Options { use_lock: false })?
+        assert r.dialect == "mysql"
+        assert r.applied.len() == 1u64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        let saw_backtick_ddl: bool = false
+        for i in 0u64..calls.len() {
+            if calls[i] is sql.RecordedCall.Exec { sql: s, .. } && s.contains("`tofu_migrations`") {
+                saw_backtick_ddl = true
+            }
+        }
+        assert saw_backtick_ddl
+    }
+}

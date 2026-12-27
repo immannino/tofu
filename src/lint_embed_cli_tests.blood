@@ -1,0 +1,264 @@
+/// Tests for offline migration linting, Blood embedding + manifest drift detection, config, and CLI.
+namespace tofu;
+
+priv fn has_diag_code(report: LintReport, code: str) -> bool {
+    for i in 0u64..report.diagnostics.len() {
+        if report.diagnostics[i].code == code { return true }
+    }
+    false
+}
+
+test "lint_files passes on clean bidirectional migrations" {
+    let files: Vec<RawMigrationFile> = [
+        RawMigrationFile {
+            filename: "0001_create_users.sql",
+            content: "-- +tofu Up\nCREATE TABLE users (id INTEGER PRIMARY KEY);\n-- +tofu Down\nDROP TABLE users;\n",
+        },
+        RawMigrationFile {
+            filename: "0002_seed_admin.sql",
+            content: "-- +tofu Up\nINSERT INTO users(id) VALUES (1);\nDELETE FROM users WHERE id = 999;\n-- +tofu Down\nDELETE FROM users WHERE id = 1;\n",
+        },
+    ]
+    let r: LintReport = lint_files(files.view_of(), LintOptions { strict: true, require_down: true })
+    assert r.ok
+    assert r.error_count == 0u64
+    assert r.warning_count == 0u64
+}
+
+test "lint_files detects all error and warning rules" {
+    let files: Vec<RawMigrationFile> = [
+        RawMigrationFile {
+            filename: "badname.sql",
+            content: "SELECT 1;",
+        },
+        RawMigrationFile {
+            filename: "0001_first.sql",
+            content: "-- +tofu Up\nCREATE TABLE a (id INT);\n",
+        },
+        RawMigrationFile {
+            filename: "0001_dup.sql",
+            content: "-- +tofu Up\n-- comment only\n-- +tofu Down\n-- empty\n",
+        },
+        RawMigrationFile {
+            filename: "0002_non_tx.sql",
+            content: "-- +tofu Up\nCREATE INDEX CONCURRENTLY idx_a ON a(id);\nBEGIN;\n-- +tofu Down\nDROP INDEX idx_a;\n",
+        },
+        RawMigrationFile {
+            filename: "0005_destructive.sql",
+            content: "-- +tofu Up\nDROP TABLE old_tbl;\nTRUNCATE logs;\nDELETE FROM sessions;\n-- +tofu Down\nSELECT 1;\n",
+        },
+        RawMigrationFile {
+            filename: "0006_broken_span.sql",
+            content: "-- +tofu Up\nSELECT 'unterminated;\n-- +tofu Down\nSELECT 1;\n",
+        },
+        RawMigrationFile {
+            filename: "0007_dup_marker.sql",
+            content: "-- +tofu Up\nSELECT 1;\n-- +tofu Up\nSELECT 2;\n-- +tofu Down\nSELECT 1;\n",
+        },
+    ]
+    let r: LintReport = lint_files(files.view_of(), LintOptions { dialect: "postgres", require_down: false, strict: false })
+    assert !r.ok
+    assert has_diag_code(r, "TOFU001")
+    assert has_diag_code(r, "TOFU002")
+    assert has_diag_code(r, "TOFU003")
+    assert has_diag_code(r, "TOFU004")
+    assert has_diag_code(r, "TOFU005")
+    assert has_diag_code(r, "TOFU006")
+    assert has_diag_code(r, "TOFU007")
+    assert has_diag_code(r, "TOFU008")
+    assert has_diag_code(r, "TOFU009")
+    assert has_diag_code(r, "TOFU010")
+    assert has_diag_code(r, "TOFU011")
+
+    // With `-- +tofu NO TRANSACTION`, CONCURRENTLY index passes without TOFU008.
+    let ok_notx: Vec<RawMigrationFile> = [
+        RawMigrationFile {
+            filename: "0001_idx.sql",
+            content: "-- +tofu NO TRANSACTION\n-- +tofu Up\nCREATE INDEX CONCURRENTLY idx_x ON x(id);\n-- +tofu Down\nDROP INDEX CONCURRENTLY idx_x;\n",
+        },
+    ]
+    let r2: LintReport = lint_files(ok_notx.view_of(), LintOptions { dialect: "postgres", strict: true })
+    assert r2.ok
+    assert r2.diagnostics.len() == 0u64
+}
+
+test "generate_blood escapes dollar signs and quotes and emits both tofu and sql migrations" {
+    let ms: Vec<Migration> = [
+        Migration {
+            version: 1i64,
+            name: "pg_func",
+            up: "CREATE FUNCTION f() RETURNS TEXT AS $$$$ SELECT 'hi \"world\" $$1'; $$$$ LANGUAGE SQL;",
+            down: "DROP FUNCTION f();",
+            no_tx: false,
+            source: "0001_pg_func.sql",
+        },
+    ]
+    let src: str = generate_blood(ms.view_of(), EmbedOptions { ns: "app.db", source_dir: "migrations" })?
+    assert src.contains("namespace app.db;")
+    assert src.contains("pub fn migrations() -> Vec<tofu.Migration>")
+    assert src.contains("pub fn sql_migrations() -> Vec<sql.Migration>")
+    assert src.contains("pub const MIGRATIONS_DIGEST: str = ")
+    // Dollar signs are escaped as `$$` in Blood string literals so interpolation does not trigger.
+    assert src.contains(r"$$$$")
+    assert src.contains(r"$$1")
+    assert src.contains("\\\"world\\\"")
+}
+
+test "embed_dir and --check roundtrip with drift detection" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tofu-embed-")?
+        defer { let _ = try tmp.close() }
+        let mdir: str = std.path.join(tmp.path(), "migrations")
+        let out_file: str = std.path.join(tmp.path(), "gen/migrations.gen.blood")
+        std.sys.Fs.make_dir_all(mdir)?
+
+        let f1: str = std.path.join(mdir, "0001_init.sql")
+        let sql1: str = "-- +tofu Up\nCREATE TABLE items (id INTEGER PRIMARY KEY);\n-- +tofu Down\nDROP TABLE items;\n"
+        std.sys.write_text(f1, sql1)?
+
+        // Check before generating -> drifted!
+        let before: EmbedReport = embed_dir(mdir, out_file, EmbedOptions { ns: "embedded" }, true)?
+        assert !before.ok
+        assert before.drifted
+        assert before.reasons.len() == 2u64
+
+        // Generate embedded Blood + tofu.manifest.
+        let gen: EmbedReport = embed_dir(mdir, out_file, EmbedOptions { ns: "embedded" }, false)?
+        assert gen.ok
+        assert !gen.drifted
+        assert gen.migration_count == 1u64
+
+        // Immediate check -> clean!
+        let clean: EmbedReport = embed_dir(mdir, out_file, EmbedOptions { ns: "embedded" }, true)?
+        assert clean.ok
+        assert !clean.drifted
+
+        // Modify source SQL -> drift detected!
+        std.sys.write_text(f1, "-- +tofu Up\nCREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);\n-- +tofu Down\nDROP TABLE items;\n")?
+        let drifted: EmbedReport = embed_dir(mdir, out_file, EmbedOptions { ns: "embedded" }, true)?
+        assert !drifted.ok
+        assert drifted.drifted
+        assert drifted.reasons.len() >= 1u64
+    }
+}
+
+test "parse_config_toml reads top-level keys and [lint]/[embed] tables" {
+    let raw: str = """
+    dir = "db/migrations"
+    database_url = "sqlite://dev.db"
+    table = "custom_migrations"
+    lock_table = "custom_lock"
+    lock_ttl_ms = 60000
+    use_lock = false
+
+    [lint]
+    require_down = true
+    dialect = "postgres"
+
+    [embed]
+    out = "src/db_migrations.gen.blood"
+    namespace = "myapp.migrations"
+    """
+    let cfg: Config = parse_config_toml(raw)?
+    assert cfg.dir == "db/migrations"
+    assert cfg.database_url == "sqlite://dev.db"
+    assert cfg.table == "custom_migrations"
+    assert cfg.lock_table == "custom_lock"
+    assert cfg.lock_ttl_ms == 60000i64
+    assert !cfg.use_lock
+    assert cfg.require_down
+    assert cfg.dialect == "postgres"
+    assert cfg.embed_out == "src/db_migrations.gen.blood"
+    assert cfg.embed_namespace == "myapp.migrations"
+}
+
+test "CLI end-to-end workflow against file-backed SQLite database" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tofu-cli-")?
+        defer { let _ = try tmp.close() }
+        let mdir: str = std.path.join(tmp.path(), "migrations")
+        let cfg_file: str = std.path.join(tmp.path(), "tofu.toml")
+        let db_path: str = std.path.join(tmp.path(), "app.db")
+        let db_url: str = "sqlite://${db_path}"
+        let out_blood: str = std.path.join(tmp.path(), "migrations.gen.blood")
+
+        // version & help
+        let v_out: CliOutcome = run_cli(["version"])
+        assert v_out.code == 0u8
+        assert v_out.stdout.contains(VERSION)
+
+        let h_out: CliOutcome = run_cli(["--help"])
+        assert h_out.code == 0u8
+        assert h_out.stdout.contains("tofu")
+
+        // init
+        let init_out: CliOutcome = run_cli(["init", "--dir", mdir.clone(), "--db", db_url.clone(), "--config", cfg_file.clone(), "--json"])
+        assert init_out.code == 0u8
+        assert init_out.stdout.contains("\"ok\": true")
+
+        // create two sequential migrations + one timestamp migration
+        let c1: CliOutcome = run_cli(["create", "create_users", "--seq", "--dir", mdir.clone(), "--config", cfg_file.clone(), "--json"])
+        assert c1.code == 0u8
+        let c2: CliOutcome = run_cli(["create", "add_notes", "--seq", "--no-tx", "--dir", mdir.clone(), "--config", cfg_file.clone(), "--json"])
+        assert c2.code == 0u8
+
+        // Populate actual SQL in both generated files
+        let p1: str = std.path.join(mdir, "0001_create_users.sql")
+        let p2: str = std.path.join(mdir, "0002_add_notes.sql")
+        std.sys.write_text(p1, "-- +tofu Up\nCREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n-- +tofu Down\nDROP TABLE users;\n")?
+        std.sys.write_text(p2, "-- +tofu NO TRANSACTION\n-- +tofu Up\nCREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);\n-- +tofu Down\nDROP TABLE notes;\n")?
+
+        // lint passes cleanly
+        let l_out: CliOutcome = run_cli(["lint", "--strict", "--dir", mdir.clone(), "--config", cfg_file.clone(), "--json"])
+        assert l_out.code == 0u8
+        assert l_out.stdout.contains("\"ok\": true")
+
+        // embed & embed --check
+        let e1: CliOutcome = run_cli(["embed", "--dir", mdir.clone(), "--out", out_blood.clone(), "--namespace", "my.db", "--config", cfg_file.clone(), "--json"])
+        assert e1.code == 0u8
+        let e2: CliOutcome = run_cli(["embed", "--dir", mdir.clone(), "--out", out_blood.clone(), "--namespace", "my.db", "--check", "--config", cfg_file.clone(), "--json"])
+        assert e2.code == 0u8
+
+        // plan -> up -> status -> verify -> redo -> down -> unlock
+        let pl: CliOutcome = run_cli(["plan", "--config", cfg_file.clone(), "--json"])
+        assert pl.code == 0u8
+        assert pl.stdout.contains("create_users")
+
+        let u_out: CliOutcome = run_cli(["up", "--config", cfg_file.clone(), "--json"])
+        assert u_out.code == 0u8
+        assert u_out.stdout.contains("\"current_version\": 2")
+
+        let s_out: CliOutcome = run_cli(["status", "--config", cfg_file.clone(), "--json"])
+        assert s_out.code == 0u8
+        assert s_out.stdout.contains("\"applied_count\": 2")
+
+        let ver_out: CliOutcome = run_cli(["verify", "--config", cfg_file.clone(), "--json"])
+        assert ver_out.code == 0u8
+        assert ver_out.stdout.contains("\"ok\": true")
+
+        let redo_out: CliOutcome = run_cli(["redo", "--config", cfg_file.clone(), "--json"])
+        assert redo_out.code == 0u8
+        assert redo_out.stdout.contains("\"current_version\": 2")
+
+        let d_out: CliOutcome = run_cli(["down", "--config", cfg_file.clone(), "--json"])
+        assert d_out.code == 0u8
+        assert d_out.stdout.contains("\"current_version\": 1")
+
+        let ul_out: CliOutcome = run_cli(["unlock", "--config", cfg_file.clone(), "--json"])
+        assert ul_out.code == 0u8
+
+        // create --timestamp generates a 14-digit YYYYMMDDHHMMSS prefix
+        let cts: CliOutcome = run_cli(["create", "audit_events", "--timestamp", "--dir", mdir.clone(), "--config", cfg_file.clone(), "--json"])
+        assert cts.code == 0u8
+        assert cts.stdout.contains("audit_events.sql")
+
+        // After adding a new migration file, embed --check fails with exit code 1 (drift!)
+        let e3: CliOutcome = run_cli(["embed", "--dir", mdir.clone(), "--out", out_blood.clone(), "--namespace", "my.db", "--check", "--config", cfg_file.clone(), "--json"])
+        assert e3.code == 1u8
+        assert e3.stdout.contains("\"drifted\": true")
+
+        // Unknown command returns exit code 2
+        let bad_cmd: CliOutcome = run_cli(["does-not-exist"])
+        assert bad_cmd.code == 2u8
+    }
+}

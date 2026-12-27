@@ -1,0 +1,115 @@
+/// Configuration loader for `tofu.toml` and `TOFU_*` environment variables.
+namespace tofu;
+
+/// Default config filename searched in the current working directory.
+pub const DEFAULT_CONFIG_FILE: str = "tofu.toml"
+
+/// Parse a `tofu.toml` document into a `Config`.
+/// Supports flat top-level keys as well as `[lint]` and `[embed]` tables.
+pub fn parse_config_toml(text: str) -> Config fails { Error } {
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        e => fail Error.Config { message: "failed to parse tofu.toml: ${e}" },
+    }
+    let cfg: Config = Config {}
+    if doc.get_str("dir") is .Some(v) { cfg.dir = v }
+    if doc.get_str("database_url") is .Some(v) { cfg.database_url = v }
+    if doc.get_str("table") is .Some(v) { cfg.table = v }
+    if doc.get_str("lock_table") is .Some(v) { cfg.lock_table = v }
+    if doc.get_str("dialect") is .Some(v) { cfg.dialect = v }
+    if doc.get_int("lock_ttl_ms") is .Some(v) {
+        if v < 0i64 {
+            fail Error.Config { message: "lock_ttl_ms must be >= 0 (got ${v})" }
+        }
+        cfg.lock_ttl_ms = v
+    }
+    if doc.get_bool("use_lock") is .Some(v) { cfg.use_lock = v }
+    if doc.get_bool("require_down") is .Some(v) { cfg.require_down = v }
+    if doc.get_str("embed_out") is .Some(v) { cfg.embed_out = v }
+    if doc.get_str("embed_namespace") is .Some(v) { cfg.embed_namespace = v }
+
+    if doc.get_table("lint") is .Some(lint_doc) {
+        if lint_doc.get_bool("require_down") is .Some(v) { cfg.require_down = v }
+        if lint_doc.get_str("dialect") is .Some(v) { cfg.dialect = v }
+    }
+    if doc.get_table("embed") is .Some(embed_doc) {
+        if embed_doc.get_str("out") is .Some(v) { cfg.embed_out = v }
+        if embed_doc.get_str("namespace") is .Some(v) { cfg.embed_namespace = v }
+    }
+    cfg
+}
+
+/// Overlay `TOFU_*` environment variables onto `cfg`.
+pub fn apply_env_overrides(mut cfg: Config) needs { std.sys.Env } {
+    if std.sys.Env.var("TOFU_DIR") is .Some(v) && v.len() > 0u64 {
+        cfg.dir = v
+    }
+    if std.sys.Env.var("TOFU_DATABASE_URL") is .Some(v) && v.len() > 0u64 {
+        cfg.database_url = v
+    }
+    if std.sys.Env.var("TOFU_TABLE") is .Some(v) && v.len() > 0u64 {
+        cfg.table = v
+    }
+    if std.sys.Env.var("TOFU_LOCK_TABLE") is .Some(v) && v.len() > 0u64 {
+        cfg.lock_table = v
+    }
+    if std.sys.Env.var("TOFU_DIALECT") is .Some(v) && v.len() > 0u64 {
+        cfg.dialect = v
+    }
+}
+
+/// Load `Config` from `config_path` (or `tofu.toml` if present) and overlay `TOFU_*` env vars.
+pub fn load_config(config_path: Option<str>) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let cfg: Config = match config_path {
+        .Some(path) => {
+            let text: str = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail Error.Config { message: "cannot read config '${path}': ${kind}" },
+                std.Malformed { .. } => fail Error.Config { message: "config '${path}' is not valid UTF-8" },
+            }
+            parse_config_toml(text)?
+        },
+        .None => {
+            let maybe_text: Option<str> = try {
+                .Some(std.sys.Fs.read_text(DEFAULT_CONFIG_FILE)?)
+            } catch {
+                std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound {
+                    .None
+                } else {
+                    fail Error.Config { message: "cannot read '${DEFAULT_CONFIG_FILE}': ${kind}" }
+                },
+                std.Malformed { .. } => fail Error.Config { message: "'${DEFAULT_CONFIG_FILE}' is not valid UTF-8" },
+            }
+            match maybe_text {
+                .Some(text) => parse_config_toml(text)?,
+                .None => Config {},
+            }
+        },
+    }
+    apply_env_overrides(mut cfg)
+    cfg
+}
+
+/// Generate a starter `tofu.toml` for `tofu init`.
+pub fn default_config_toml(dir: str, db_url: str) -> str {
+    let effective_dir: str = if dir.len() > 0u64 { dir.clone() } else { "migrations" }
+    let effective_db: str = if db_url.len() > 0u64 { db_url.clone() } else { "sqlite://app.db" }
+    """
+    # tofu configuration (https://github.com/immannino/tofu)
+    dir = "${effective_dir}"
+    database_url = "${effective_db}"
+    table = "${DEFAULT_TABLE}"
+    lock_table = "${DEFAULT_LOCK_TABLE}"
+    lock_ttl_ms = 300000
+    use_lock = true
+
+    [lint]
+    require_down = false
+
+    [embed]
+    out = "src/migrations.gen.blood"
+    namespace = "migrations"
+    """
+}

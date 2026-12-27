@@ -1,0 +1,16 @@
+/// tofu (鹅血 / E Xie — goose blood tofu, an homage to pressly/goose):
+/// database-agnostic SQL schema migration library, CLI runner, linter, and Blood embedder (`namespace tofu`).
+Package {
+    name: "tofu"
+    version: "0.1.0"
+    entry: "tofu.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

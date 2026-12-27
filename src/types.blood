@@ -1,0 +1,328 @@
+/// Core data structures, options, error taxonomy, and JSON-serializable reports for `tofu`.
+namespace tofu;
+
+/// Package version reported by the CLI and embedded headers.
+pub const VERSION: str = "0.1.0"
+
+/// Default schema migration history table name.
+pub const DEFAULT_TABLE: str = "tofu_migrations"
+
+/// Default portable migration lock table name.
+pub const DEFAULT_LOCK_TABLE: str = "tofu_migrations_lock"
+
+/// Default stale-lock threshold in milliseconds (5 minutes).
+pub const DEFAULT_LOCK_TTL_MS: i64 = 300_000i64
+
+/// Unified error type returned by `tofu` parsing, splitting, locking, execution, embedding, and CLI operations.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidMigration { file: str, message: str },
+    DuplicateVersion { version: i64, first: str, second: str },
+    MissingDown { version: i64, name: str },
+    ChecksumMismatch { version: i64, name: str, expected: str, actual: str },
+    DirtyState { version: i64, name: str },
+    OutOfOrder { version: i64, latest_applied: i64 },
+    LockHeld { owner: str, locked_at_ms: i64 },
+    Sql { err: sql.Error, context: str },
+    InvalidOption { message: str },
+    Io { message: str },
+    Config { message: str },
+    Drift { message: str },
+}
+
+/// Format an `Error` as a concise human-readable diagnostic string.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidMigration { file, message } => if file.len() > 0u64 {
+            "invalid migration '${file}': ${message}"
+        } else {
+            "invalid migration: ${message}"
+        },
+        .DuplicateVersion { version, first, second } =>
+            "duplicate migration version ${version}: '${first}' and '${second}'",
+        .MissingDown { version, name } =>
+            "migration ${version} (${name}) has no Down section",
+        .ChecksumMismatch { version, name, expected, actual } =>
+            "checksum mismatch for migration ${version} (${name}): expected ${expected}, database has ${actual}",
+        .DirtyState { version, name } =>
+            "migration ${version} (${name}) is marked dirty; inspect the database and run `tofu mark-clean ${version}` or `tofu force`",
+        .OutOfOrder { version, latest_applied } =>
+            "migration ${version} is older than latest applied version ${latest_applied} (pass allow_out_of_order to apply)",
+        .LockHeld { owner, locked_at_ms } =>
+            "migration lock is held by '${owner}' since ${locked_at_ms}ms (run `tofu unlock` to force release)",
+        .Sql { err, context } => if context.len() > 0u64 {
+            "sql error (${err}) during ${context}"
+        } else {
+            "sql error: ${err}"
+        },
+        .InvalidOption { message } => "invalid option: ${message}",
+        .Io { message } => "io error: ${message}",
+        .Config { message } => "config error: ${message}",
+        .Drift { message } => "embed drift: ${message}",
+    }
+}
+
+/// Return the canonical lowercase name of a `sql.Dialect`.
+pub fn dialect_name(d: sql.Dialect) -> str {
+    match d {
+        sql.Dialect.Sqlite => "sqlite",
+        sql.Dialect.Postgres => "postgres",
+        sql.Dialect.Mysql => "mysql",
+        sql.Dialect.Duckdb => "duckdb",
+    }
+}
+
+/// Parse a dialect name (`sqlite`, `postgres`/`postgresql`/`pg`, `mysql`, `duckdb`).
+pub fn parse_dialect(raw: str) -> Option<sql.Dialect> {
+    let s: str = std.text.ascii_lower_str(raw.trim())
+    if s == "sqlite" || s == "sqlite3" { .Some(sql.Dialect.Sqlite) }
+    else if s == "postgres" || s == "postgresql" || s == "pg" { .Some(sql.Dialect.Postgres) }
+    else if s == "mysql" || s == "mariadb" { .Some(sql.Dialect.Mysql) }
+    else if s == "duckdb" { .Some(sql.Dialect.Duckdb) }
+    else { .None }
+}
+
+/// One bidirectional SQL schema migration.
+@derive(std.Json, Eq, Show)
+pub struct Migration {
+    pub version: i64,
+    pub name: str,
+    pub up: str,
+    pub down: str = "",
+    pub no_tx: bool = false,
+    pub source: str = "",
+}
+
+/// Compute the lowercase 64-character SHA-256 hex digest of arbitrary UTF-8 SQL text.
+pub fn sha256_hex(text: str) -> str {
+    let bytes: [u8] = text
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Compute the SHA-256 hex checksum of a migration's `up` SQL body.
+pub fn Migration.checksum(m: Migration) -> str {
+    sha256_hex(m.up)
+}
+
+/// Whether `m` contains non-whitespace SQL in its `down` section.
+pub fn Migration.has_down(m: Migration) -> bool {
+    m.down.trim().len() > 0u64
+}
+
+/// Convert `m` into Blood's built-in forward-only `sql.Migration`.
+pub fn Migration.to_sql_migration(m: Migration) -> sql.Migration {
+    sql.Migration {
+        version: m.version,
+        name: m.name.clone(),
+        up: m.up.clone(),
+    }
+}
+
+/// Migration direction for planning and execution.
+@derive(Copy, std.Json, Eq, Show)
+pub enum Direction {
+    Up,
+    Down,
+}
+
+/// Observed state of a single migration version across source files and database history.
+@derive(Copy, std.Json, Eq, Show)
+pub enum MigrationState {
+    Applied,
+    Pending,
+    Dirty,
+    ChecksumMismatch,
+    MissingOnDisk,
+    OutOfOrder,
+}
+
+/// Per-migration status entry returned by `status`.
+@derive(std.Json, Eq, Show)
+pub struct MigrationStatusEntry {
+    pub version: i64,
+    pub name: str,
+    pub state: MigrationState,
+    pub checksum: str,
+    pub applied_checksum: str = "",
+    pub applied_at_ms: i64 = 0i64,
+    pub execution_ms: i64 = 0i64,
+    pub no_tx: bool = false,
+    pub has_down: bool = false,
+}
+
+/// Current state of the portable migration lock row.
+@derive(std.Json, Eq, Show)
+pub struct LockInfo {
+    pub locked: bool,
+    pub owner: str = "",
+    pub locked_at_ms: i64 = 0i64,
+}
+
+/// Full status snapshot of migrations against a database.
+@derive(std.Json, Eq, Show)
+pub struct StatusReport {
+    pub dialect: str,
+    pub table: str,
+    pub current_version: i64,
+    pub applied_count: u64,
+    pub pending_count: u64,
+    pub dirty_count: u64,
+    pub mismatch_count: u64,
+    pub missing_count: u64,
+    pub out_of_order_count: u64,
+    pub locked: bool,
+    pub lock_owner: str = "",
+    pub entries: Vec<MigrationStatusEntry>,
+}
+
+/// One step in a dry-run migration plan.
+@derive(std.Json, Eq, Show)
+pub struct PlannedStep {
+    pub version: i64,
+    pub name: str,
+    pub direction: Direction,
+    pub no_tx: bool,
+    pub statements: Vec<str>,
+    pub checksum: str,
+}
+
+/// Dry-run migration plan returned by `plan_up` and `plan_down`.
+@derive(std.Json, Eq, Show)
+pub struct PlanReport {
+    pub dialect: str,
+    pub direction: Direction,
+    pub steps: Vec<PlannedStep>,
+}
+
+/// Record of one migration applied or rolled back during a run.
+@derive(std.Json, Eq, Show)
+pub struct AppliedStep {
+    pub version: i64,
+    pub name: str,
+    pub direction: Direction,
+    pub no_tx: bool,
+    pub statements_run: u64,
+    pub execution_ms: i64,
+}
+
+/// Execution summary returned by `up`, `down`, and `redo`.
+@derive(std.Json, Eq, Show)
+pub struct RunReport {
+    pub dialect: str,
+    pub direction: Direction,
+    pub dry_run: bool,
+    pub applied: Vec<AppliedStep>,
+    pub current_version: i64,
+}
+
+/// One integrity issue detected by `verify`.
+@derive(std.Json, Eq, Show)
+pub struct VerifyIssue {
+    pub code: str,
+    pub version: i64,
+    pub name: str,
+    pub message: str,
+}
+
+/// Read-only verification summary returned by `verify`.
+@derive(std.Json, Eq, Show)
+pub struct VerifyReport {
+    pub ok: bool,
+    pub dialect: str,
+    pub checked: u64,
+    pub issues: Vec<VerifyIssue>,
+}
+
+/// Execution and safety options shared across `tofu` engine operations.
+@derive(std.Json, Eq, Show)
+pub struct Options {
+    pub table: str = DEFAULT_TABLE,
+    pub lock_table: str = DEFAULT_LOCK_TABLE,
+    pub use_lock: bool = true,
+    pub lock_ttl_ms: i64 = DEFAULT_LOCK_TTL_MS,
+    pub owner: str = "",
+    pub target_version: Option<i64> = .None,
+    pub max_steps: Option<u64> = .None,
+    pub allow_out_of_order: bool = false,
+    pub dry_run: bool = false,
+    pub verify_checksums: bool = true,
+}
+
+/// Severity of a static lint diagnostic.
+@derive(Copy, std.Json, Eq, Show)
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+/// One structured static-analysis diagnostic from `tofu lint`.
+@derive(std.Json, Eq, Show)
+pub struct Diagnostic {
+    pub code: str,
+    pub severity: Severity,
+    pub file: str,
+    pub line: u64,
+    pub message: str,
+    pub hint: str,
+}
+
+/// Options controlling offline migration linting.
+@derive(std.Json, Eq, Show)
+pub struct LintOptions {
+    pub dialect: str = "sqlite",
+    pub require_down: bool = false,
+    pub strict: bool = false,
+}
+
+/// Structured result of `lint_files` or `lint_dir`.
+@derive(std.Json, Eq, Show)
+pub struct LintReport {
+    pub ok: bool,
+    pub files_checked: u64,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Raw unparsed migration file loaded from disk or constructed in memory for linting.
+@derive(Eq, Show)
+pub struct RawMigrationFile {
+    pub filename: str,
+    pub content: str,
+}
+
+/// Options controlling Blood source embedding (`tofu embed`).
+@derive(std.Json, Eq, Show)
+pub struct EmbedOptions {
+    pub ns: str = "migrations",
+    pub source_dir: str = "migrations",
+}
+
+/// Structured result of `embed_dir`.
+@derive(std.Json, Eq, Show)
+pub struct EmbedReport {
+    pub ok: bool,
+    pub check_only: bool,
+    pub out_file: str,
+    pub manifest_file: str,
+    pub migration_count: u64,
+    pub output_sha256: str,
+    pub drifted: bool,
+    pub reasons: Vec<str>,
+}
+
+/// Project configuration loaded from `tofu.toml` and environment variables.
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub dir: str = "migrations",
+    pub database_url: str = "",
+    pub table: str = DEFAULT_TABLE,
+    pub lock_table: str = DEFAULT_LOCK_TABLE,
+    pub dialect: str = "",
+    pub lock_ttl_ms: i64 = DEFAULT_LOCK_TTL_MS,
+    pub use_lock: bool = true,
+    pub require_down: bool = false,
+    pub embed_out: str = "",
+    pub embed_namespace: str = "migrations",
+}

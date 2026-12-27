@@ -1,0 +1,407 @@
+/// Offline migration linter and static SQL safety analyzer (no database required).
+namespace tofu;
+
+priv fn tokenize_upper_words(stmt: str, dialect: sql.Dialect) -> Vec<str> {
+    let bs: [u8] = stmt
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    let out: Vec<str> = Vec.new<str>()
+    while i < n {
+        let b: u8 = bs[i]
+        // Whitespace
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+            continue
+        }
+        // Line comment
+        if b == 45u8 && i + 1u64 < n && bs[i + 1u64] == 45u8 {
+            i += 2u64
+            while i < n && bs[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        // Block comment
+        if b == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+            let nested: bool = dialect is sql.Dialect.Postgres || dialect is sql.Dialect.Duckdb
+            let depth: u64 = 1u64
+            i += 2u64
+            while i < n && depth > 0u64 {
+                if nested && bs[i] == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+                    depth += 1u64
+                    i += 2u64
+                } else if bs[i] == 42u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        // Skip single-quoted strings
+        if b == 39u8 {
+            i += 1u64
+            while i < n {
+                if bs[i] == 39u8 {
+                    if i + 1u64 < n && bs[i + 1u64] == 39u8 { i += 2u64 }
+                    else { i += 1u64; break }
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        // Skip double-quoted identifiers
+        if b == 34u8 {
+            i += 1u64
+            while i < n {
+                if bs[i] == 34u8 {
+                    if i + 1u64 < n && bs[i + 1u64] == 34u8 { i += 2u64 }
+                    else { i += 1u64; break }
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        // Identifier / keyword
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 {
+            let start: u64 = i
+            i += 1u64
+            while i < n && ((bs[i] >= 65u8 && bs[i] <= 90u8)
+                || (bs[i] >= 97u8 && bs[i] <= 122u8)
+                || (bs[i] >= 48u8 && bs[i] <= 57u8)
+                || bs[i] == 95u8)
+            {
+                i += 1u64
+            }
+            let kw: str = stmt[start..i].clone()
+            out.push(std.text.ascii_upper_str(kw))
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn words_contain(words: [str], target: str) -> bool {
+    for i in 0u64..words.len() {
+        if words[i] == target { return true }
+    }
+    false
+}
+
+priv fn words_has_pair(words: [str], a: str, b: str) -> bool {
+    if words.len() < 2u64 { return false }
+    for i in 0u64..words.len() - 1u64 {
+        if words[i] == a && words[i + 1u64] == b { return true }
+    }
+    false
+}
+
+priv fn detect_non_tx_ddl(words: [str]) -> Option<str> {
+    if words.len() == 0u64 { return .None }
+    let w0: str = words[0].clone()
+    if w0 == "VACUUM" {
+        return .Some("VACUUM")
+    }
+    if (w0 == "CREATE" || w0 == "DROP" || w0 == "REINDEX") && words_contain(words, "CONCURRENTLY") {
+        return .Some("${w0} ... CONCURRENTLY")
+    }
+    if w0 == "ALTER" && words.len() >= 2u64 && words[1] == "TYPE" && words_has_pair(words, "ADD", "VALUE") {
+        return .Some("ALTER TYPE ... ADD VALUE")
+    }
+    if (w0 == "CREATE" || w0 == "DROP") && words.len() >= 2u64 && words[1] == "DATABASE" {
+        return .Some("${w0} DATABASE")
+    }
+    .None
+}
+
+priv fn detect_destructive_sql(words: [str]) -> Option<(str, str)> {
+    if words.len() == 0u64 { return .None }
+    let w0: str = words[0].clone()
+    if w0 == "TRUNCATE" {
+        return .Some(("TRUNCATE statement destroys all rows in a table", "ensure data backup or migrate data before truncating"))
+    }
+    if w0 == "DROP" && words.len() >= 2u64 && words[1] == "TABLE" {
+        return .Some(("DROP TABLE permanently removes a table and its data", "verify no running code depends on this table before dropping"))
+    }
+    if w0 == "ALTER" && words_has_pair(words, "DROP", "COLUMN") {
+        return .Some(("ALTER TABLE ... DROP COLUMN permanently removes column data", "stop reading/writing the column in application code first"))
+    }
+    if w0 == "DELETE" && !words_contain(words, "WHERE") {
+        return .Some(("DELETE without a WHERE clause removes every row in the table", "add a WHERE predicate or document intentional full-table deletion"))
+    }
+    .None
+}
+
+priv fn is_timestamp_style(prefix: str) -> bool {
+    prefix.len() >= 12u64
+}
+
+/// Lint an in-memory slice of raw migration files without touching any database.
+pub fn lint_files(files: [RawMigrationFile], opts: LintOptions) -> LintReport {
+    let dialect: sql.Dialect = parse_dialect(opts.dialect) ?? sql.Dialect.Sqlite
+    let diags: Vec<Diagnostic> = Vec.new<Diagnostic>()
+    let parsed_list: Vec<ParsedFile> = Vec.with_capacity<ParsedFile>(files.len())
+    let seen_versions: Map<i64, str> = Map.new<i64, str>()
+
+    for i in 0u64..files.len() {
+        let f = files[i]
+        let parsed: ParsedFile = try {
+            parse_migration_file(f.filename, f.content)?
+        } catch {
+            err => {
+                diags.push(Diagnostic {
+                    code: "TOFU001",
+                    severity: .Error,
+                    file: f.filename.clone(),
+                    line: 1u64,
+                    message: err.message(),
+                    hint: "rename the file to `<version>_<name>.sql` (e.g. `0001_create_users.sql`)",
+                })
+                continue
+            },
+        }
+
+        let m = parsed.migration
+        // TOFU002: duplicate version
+        if seen_versions.get_view(m.version) is .Some(prev_file) {
+            diags.push(Diagnostic {
+                code: "TOFU002",
+                severity: .Error,
+                file: f.filename.clone(),
+                line: 1u64,
+                message: "duplicate migration version ${m.version} (already defined by '${prev_file}')",
+                hint: "assign a unique ascending version number to each migration file",
+            })
+        } else {
+            seen_versions.insert(m.version, f.filename.clone())
+        }
+
+        // TOFU011: duplicate Up / Down markers
+        if parsed.duplicate_up_line > 0u64 {
+            diags.push(Diagnostic {
+                code: "TOFU011",
+                severity: .Error,
+                file: f.filename.clone(),
+                line: parsed.duplicate_up_line,
+                message: "duplicate Up directive marker in '${f.filename}'",
+                hint: "keep only one `-- +tofu Up` section per migration file",
+            })
+        }
+        if parsed.duplicate_down_line > 0u64 {
+            diags.push(Diagnostic {
+                code: "TOFU011",
+                severity: .Error,
+                file: f.filename.clone(),
+                line: parsed.duplicate_down_line,
+                message: "duplicate Down directive marker in '${f.filename}'",
+                hint: "keep only one `-- +tofu Down` section per migration file",
+            })
+        }
+
+        // TOFU004: missing Down section
+        if !parsed.has_down_marker {
+            let sev: Severity = if opts.require_down { .Error } else { .Warning }
+            diags.push(Diagnostic {
+                code: "TOFU004",
+                severity: sev,
+                file: f.filename.clone(),
+                line: 1u64,
+                message: "migration '${f.filename}' has no Down section",
+                hint: "add `-- +tofu Down` with rollback SQL so `tofu down` and `tofu redo` can revert cleanly",
+            })
+        }
+
+        // Check lexical spans and statements in Up
+        let (up_stmts, up_issue): (Vec<str>, Option<SpanIssue>) = split_and_check_spans(m.up, dialect)
+        if up_issue is .Some(issue) {
+            diags.push(Diagnostic {
+                code: "TOFU007",
+                severity: .Error,
+                file: f.filename.clone(),
+                line: parsed.up_start_line + issue.line - 1u64,
+                message: "Up SQL: ${issue.message}",
+                hint: issue.hint,
+            })
+        } else {
+            // TOFU005: empty Up
+            if up_stmts.len() == 0u64 {
+                diags.push(Diagnostic {
+                    code: "TOFU005",
+                    severity: .Error,
+                    file: f.filename.clone(),
+                    line: parsed.up_start_line,
+                    message: "Up section in '${f.filename}' contains no executable SQL statements",
+                    hint: "add SQL statements under `-- +tofu Up` or remove the empty migration",
+                })
+            }
+            for s in 0u64..up_stmts.len() {
+                let stmt: str = up_stmts[s].clone()
+                let words: Vec<str> = tokenize_upper_words(stmt, dialect)
+                // TOFU008: non-transactional DDL without NO TRANSACTION
+                if !m.no_tx {
+                    if detect_non_tx_ddl(words.view_of()) is .Some(op) {
+                        diags.push(Diagnostic {
+                            code: "TOFU008",
+                            severity: .Error,
+                            file: f.filename.clone(),
+                            line: parsed.up_start_line,
+                            message: "`${op}` cannot run inside a transaction block",
+                            hint: "add `-- +tofu NO TRANSACTION` at the top of '${f.filename}'",
+                        })
+                    }
+                    // TOFU010: explicit transaction control in transactional migration
+                    if detect_tx_control(stmt, dialect) is .Some(kw) {
+                        diags.push(Diagnostic {
+                            code: "TOFU010",
+                            severity: .Error,
+                            file: f.filename.clone(),
+                            line: parsed.up_start_line,
+                            message: "explicit transaction control `${kw}` inside a transactional migration",
+                            hint: "remove `${kw}` (tofu wraps migrations in a transaction automatically) or add `-- +tofu NO TRANSACTION`",
+                        })
+                    }
+                }
+                // TOFU009: destructive SQL in Up
+                if detect_destructive_sql(words.view_of()) is .Some((msg, hint)) {
+                    diags.push(Diagnostic {
+                        code: "TOFU009",
+                        severity: .Warning,
+                        file: f.filename.clone(),
+                        line: parsed.up_start_line,
+                        message: msg,
+                        hint,
+                    })
+                }
+            }
+        }
+
+        // Check Down section if present
+        if parsed.has_down_marker {
+            let (down_stmts, down_issue): (Vec<str>, Option<SpanIssue>) = split_and_check_spans(m.down, dialect)
+            if down_issue is .Some(issue) {
+                diags.push(Diagnostic {
+                    code: "TOFU007",
+                    severity: .Error,
+                    file: f.filename.clone(),
+                    line: parsed.down_start_line + issue.line - 1u64,
+                    message: "Down SQL: ${issue.message}",
+                    hint: issue.hint,
+                })
+            } else {
+                if down_stmts.len() == 0u64 {
+                    diags.push(Diagnostic {
+                        code: "TOFU006",
+                        severity: .Warning,
+                        file: f.filename.clone(),
+                        line: parsed.down_start_line,
+                        message: "Down section in '${f.filename}' is empty",
+                        hint: "add rollback SQL under `-- +tofu Down`",
+                    })
+                }
+                if !m.no_tx {
+                    for s in 0u64..down_stmts.len() {
+                        let stmt: str = down_stmts[s].clone()
+                        let words: Vec<str> = tokenize_upper_words(stmt, dialect)
+                        if detect_non_tx_ddl(words.view_of()) is .Some(op) {
+                            diags.push(Diagnostic {
+                                code: "TOFU008",
+                                severity: .Error,
+                                file: f.filename.clone(),
+                                line: parsed.down_start_line,
+                                message: "Down SQL uses `${op}` which cannot run inside a transaction block",
+                                hint: "add `-- +tofu NO TRANSACTION` to '${f.filename}'",
+                            })
+                        }
+                        if detect_tx_control(stmt, dialect) is .Some(kw) {
+                            diags.push(Diagnostic {
+                                code: "TOFU010",
+                                severity: .Error,
+                                file: f.filename.clone(),
+                                line: parsed.down_start_line,
+                                message: "Down SQL contains explicit transaction control `${kw}` inside a transactional migration",
+                                hint: "remove `${kw}` or add `-- +tofu NO TRANSACTION`",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        parsed_list.push(parsed)
+    }
+
+    // TOFU003: Check ordering / mixed numbering style / sequential gaps across valid files.
+    if parsed_list.len() > 1u64 {
+        let has_seq: bool = false
+        let has_ts: bool = false
+        for i in 0u64..parsed_list.len() {
+            if is_timestamp_style(parsed_list[i].raw_version_prefix) {
+                has_ts = true
+            } else {
+                has_seq = true
+            }
+        }
+        if has_seq && has_ts {
+            diags.push(Diagnostic {
+                code: "TOFU003",
+                severity: .Warning,
+                file: parsed_list[0].migration.source.clone(),
+                line: 1u64,
+                message: "mixed sequential and timestamp migration versions in the same directory",
+                hint: "standardize on either sequential (`0001_...`) or timestamp (`YYYYMMDDHHMMSS_...`) numbering",
+            })
+        } else {
+            // Check filename sort order vs numeric version order (e.g. `9_foo.sql` vs `10_bar.sql` unpadded).
+            for i in 1u64..parsed_list.len() {
+                let prev = parsed_list[i - 1u64]
+                let curr = parsed_list[i]
+                if curr.migration.version < prev.migration.version {
+                    diags.push(Diagnostic {
+                        code: "TOFU003",
+                        severity: .Warning,
+                        file: curr.migration.source.clone(),
+                        line: 1u64,
+                        message: "filename order disagrees with numeric version (${prev.migration.source} precedes ${curr.migration.source})",
+                        hint: "zero-pad sequential versions consistently (e.g. `0009_...`, `0010_...`)",
+                    })
+                } else if !has_ts && curr.migration.version > prev.migration.version + 1i64 {
+                    diags.push(Diagnostic {
+                        code: "TOFU003",
+                        severity: .Warning,
+                        file: curr.migration.source.clone(),
+                        line: 1u64,
+                        message: "non-contiguous sequential version gap (${prev.migration.version} -> ${curr.migration.version})",
+                        hint: "verify no migration file was accidentally deleted or misnumbered",
+                    })
+                }
+            }
+        }
+    }
+
+    let error_count: u64 = 0u64
+    let warning_count: u64 = 0u64
+    for i in 0u64..diags.len() {
+        match diags[i].severity {
+            .Error => { error_count += 1u64 },
+            .Warning => { warning_count += 1u64 },
+            .Info => {},
+        }
+    }
+    let ok: bool = error_count == 0u64 && (!opts.strict || warning_count == 0u64)
+
+    LintReport {
+        ok,
+        files_checked: files.len(),
+        error_count,
+        warning_count,
+        diagnostics: diags,
+    }
+}
+
+/// Lint all `.sql` migration files in `dir` without requiring a database connection.
+pub fn lint_dir(dir: str, opts: LintOptions) -> LintReport needs { std.sys.Fs } fails { Error } {
+    let raw: Vec<RawMigrationFile> = load_raw_dir(dir)?
+    lint_files(raw.view_of(), opts)
+}

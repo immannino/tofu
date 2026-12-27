@@ -1,0 +1,140 @@
+/// Portable database-level migration lock (`tofu_migrations_lock`) across any `sql.Db`.
+namespace tofu;
+
+@derive(sql.Row)
+priv struct LockRow {
+    pub owner: str,
+    pub locked_at_ms: i64,
+}
+
+priv fn validate_table_name(name: str, label: str) fails { Error } {
+    if name.len() == 0u64 || name.len() > 128u64 {
+        fail Error.InvalidOption { message: "${label} must be 1..128 characters" }
+    }
+    let first: u8 = name.byte(0u64)
+    let first_ok: bool = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !first_ok {
+        fail Error.InvalidOption { message: "${label} '${name}' must start with an ASCII letter or `_`" }
+    }
+    for i in 1u64..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+        if !ok {
+            fail Error.InvalidOption { message: "${label} '${name}' may only contain ASCII letters, digits, and `_`" }
+        }
+    }
+}
+
+priv fn quote_ident_for(dialect: sql.Dialect, name: str) -> str {
+    match dialect {
+        sql.Dialect.Mysql => "`${name}`",
+        _ => "\"${name}\"",
+    }
+}
+
+/// Ensure the portable lock table (`opts.lock_table`) exists.
+pub fn ensure_lock_table(opts: Options) needs { sql.Db } fails { Error } {
+    validate_table_name(opts.lock_table, "lock_table")?
+    let dialect: sql.Dialect = sql.Db.dialect()
+    let qname: str = quote_ident_for(dialect, opts.lock_table)
+    let ddl: str = match dialect {
+        sql.Dialect.Sqlite =>
+            "CREATE TABLE IF NOT EXISTS ${qname} (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, locked_at_ms INTEGER NOT NULL)",
+        sql.Dialect.Postgres | sql.Dialect.Duckdb =>
+            "CREATE TABLE IF NOT EXISTS ${qname} (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, locked_at_ms BIGINT NOT NULL)",
+        sql.Dialect.Mysql =>
+            "CREATE TABLE IF NOT EXISTS ${qname} (id INT PRIMARY KEY, owner VARCHAR(255) NOT NULL, locked_at_ms BIGINT NOT NULL)",
+    }
+    try {
+        let _ = sql.exec(ddl, [])?
+    } catch {
+        err => fail Error.Sql { err, context: "creating lock table '${opts.lock_table}'" },
+    }
+}
+
+/// Inspect current lock status without modifying the database.
+/// Returns `LockInfo { locked: false }` if the lock table does not exist yet.
+pub fn lock_status(opts: Options) -> LockInfo needs { sql.Db } fails { Error } {
+    validate_table_name(opts.lock_table, "lock_table")?
+    let res: Option<LockRow> = try {
+        sql"SELECT owner, locked_at_ms FROM ${sql.ident(opts.lock_table)} WHERE id = ${1i64}".query_opt<LockRow>()?
+    } catch {
+        sql.Error.NotFound | sql.Error.Usage | sql.Error.Syntax { .. } => return LockInfo { locked: false },
+        err => fail Error.Sql { err, context: "reading lock table '${opts.lock_table}'" },
+    }
+    match res {
+        .Some(row) => LockInfo {
+            locked: true,
+            owner: row.owner,
+            locked_at_ms: row.locked_at_ms,
+        },
+        .None => LockInfo { locked: false },
+    }
+}
+
+/// Acquire the single-row migration lock for `owner` at `now_ms`.
+/// Reclaims stale locks whose age is at least `opts.lock_ttl_ms` (when `lock_ttl_ms > 0`).
+pub fn acquire_lock(opts: Options, now_ms: i64, owner: str) needs { sql.Db } fails { Error } {
+    ensure_lock_table(opts)?
+    let existing: Option<LockRow> = try {
+        sql"SELECT owner, locked_at_ms FROM ${sql.ident(opts.lock_table)} WHERE id = ${1i64}".query_opt<LockRow>()?
+    } catch {
+        err => fail Error.Sql { err, context: "checking lock table '${opts.lock_table}'" },
+    }
+    if existing is .Some(row) {
+        let stale: bool = opts.lock_ttl_ms > 0i64 && (now_ms - row.locked_at_ms) >= opts.lock_ttl_ms
+        if !stale {
+            fail Error.LockHeld { owner: row.owner, locked_at_ms: row.locked_at_ms }
+        }
+        // Conditional compare-and-swap update to safely reclaim a stale lock.
+        let prev_owner: str = row.owner.clone()
+        let prev_at: i64 = row.locked_at_ms
+        let updated: i64 = try {
+            sql"UPDATE ${sql.ident(opts.lock_table)} SET owner = $owner, locked_at_ms = $now_ms WHERE id = ${1i64} AND owner = $prev_owner AND locked_at_ms = $prev_at".exec()?
+        } catch {
+            err => fail Error.Sql { err, context: "reclaiming stale lock" },
+        }
+        if updated != 1i64 {
+            // Someone else reclaimed or modified the lock concurrently.
+            let latest: LockInfo = lock_status(opts)?
+            fail Error.LockHeld {
+                owner: if latest.owner.len() > 0u64 { latest.owner } else { prev_owner },
+                locked_at_ms: if latest.locked { latest.locked_at_ms } else { prev_at },
+            }
+        }
+        return
+    }
+    try {
+        let _ = sql"INSERT INTO ${sql.ident(opts.lock_table)} (id, owner, locked_at_ms) VALUES (${1i64}, $owner, $now_ms)".exec()?
+    } catch {
+        sql.Error.UniqueViolation | sql.Error.Constraint => {
+            let latest: LockInfo = lock_status(opts)?
+            fail Error.LockHeld { owner: latest.owner, locked_at_ms: latest.locked_at_ms }
+        },
+        err => fail Error.Sql { err, context: "acquiring migration lock" },
+    }
+}
+
+/// Release the migration lock if still owned by `owner`.
+pub fn release_lock(opts: Options, owner: str) needs { sql.Db } fails { Error } {
+    validate_table_name(opts.lock_table, "lock_table")?
+    try {
+        let _ = sql"DELETE FROM ${sql.ident(opts.lock_table)} WHERE id = ${1i64} AND owner = $owner".exec()?
+    } catch {
+        err => fail Error.Sql { err, context: "releasing migration lock" },
+    }
+}
+
+/// Forcefully clear any active migration lock row. Returns `true` if a lock row was removed.
+pub fn force_unlock(opts: Options) -> bool needs { sql.Db } fails { Error } {
+    ensure_lock_table(opts)?
+    let removed: i64 = try {
+        sql"DELETE FROM ${sql.ident(opts.lock_table)} WHERE id = ${1i64}".exec()?
+    } catch {
+        err => fail Error.Sql { err, context: "forcing unlock on '${opts.lock_table}'" },
+    }
+    removed > 0i64
+}

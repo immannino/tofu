@@ -1,0 +1,155 @@
+/// Deterministic `tofu.manifest` generation and CI drift verification (`tofu embed --check`).
+namespace tofu;
+
+/// Header line written at the top of `tofu.manifest`.
+pub const MANIFEST_HEADER: str = "# tofu-manifest v1"
+
+/// Default manifest filename placed beside the generated Blood embed file.
+pub const MANIFEST_FILE: str = "tofu.manifest"
+
+/// Compute the sibling `tofu.manifest` path for a given generated output file path.
+pub fn manifest_path_for(out_file: str) -> str {
+    match std.path.parent_view_in(std.path.host_flavor(), out_file) {
+        .Some(parent) => if parent.len() == 0u64 || parent == "." {
+            MANIFEST_FILE
+        } else {
+            std.path.join(parent.to_owned(), MANIFEST_FILE)
+        },
+        .None => MANIFEST_FILE,
+    }
+}
+
+/// Format a deterministic `tofu.manifest` tracking every source `.sql` SHA-256 and the output `.blood` SHA-256.
+pub fn format_manifest(
+    raw_files: [RawMigrationFile],
+    out_basename: str,
+    out_sha256: str,
+    ns: str,
+) -> str {
+    let out: str = ""
+    out.push(MANIFEST_HEADER)
+    out.push("\nnamespace\t")
+    out.push(ns)
+    out.push("\n")
+    for i in 0u64..raw_files.len() {
+        let f = raw_files[i]
+        out.push("source\t")
+        out.push(sha256_hex(f.content))
+        out.push("\t")
+        out.push(f.filename)
+        out.push("\n")
+    }
+    out.push("output\t")
+    out.push(out_sha256)
+    out.push("\t")
+    out.push(out_basename)
+    out.push("\n")
+    out
+}
+
+priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound {
+            .None
+        } else {
+            fail Error.Io { message: "cannot read '${path}': ${kind}" }
+        },
+        std.Malformed { .. } => fail Error.Io { message: "'${path}' is not valid UTF-8" },
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) && parent.len() > 0u64 && parent != "." {
+        try {
+            if !std.sys.Fs.exists(parent)? {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+        } catch {
+            e => fail Error.Io { message: "cannot create directory '${parent}': ${e}" },
+        }
+    }
+}
+
+priv fn write_file_atomic(path: str, content: str) needs { std.sys.Fs } fails { Error } {
+    ensure_parent_dir(path)?
+    let bytes: [u8] = content
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => fail Error.Io { message: "cannot write '${path}': ${e}" },
+    }
+}
+
+/// Generate or verify embedded Blood migrations and their sibling `tofu.manifest`.
+/// When `check_only == true`, never writes to disk and reports byte-for-byte drift cleanly.
+pub fn embed_dir(
+    dir: str,
+    out_file: str,
+    opts: EmbedOptions,
+    check_only: bool,
+) -> EmbedReport needs { std.sys.Fs } fails { Error } {
+    if out_file.trim().len() == 0u64 {
+        fail Error.InvalidOption { message: "--out FILE must not be empty" }
+    }
+    let raw: Vec<RawMigrationFile> = load_raw_dir(dir)?
+    let migrations: Vec<Migration> = Vec.with_capacity<Migration>(raw.len())
+    for i in 0u64..raw.len() {
+        migrations.push(parse_migration(raw[i].filename, raw[i].content)?)
+    }
+    sort_and_validate_migrations(mut migrations)?
+
+    let effective_opts: EmbedOptions = EmbedOptions {
+        ns: opts.ns.clone(),
+        source_dir: if opts.source_dir.len() > 0u64 { opts.source_dir.clone() } else { dir.clone() },
+    }
+    let generated: str = generate_blood(migrations.view_of(), effective_opts)?
+    let out_sha: str = sha256_hex(generated)
+    let mf_path: str = manifest_path_for(out_file)
+    let expected_manifest: str = format_manifest(raw.view_of(), basename(out_file), out_sha, opts.ns)
+
+    if check_only {
+        let reasons: Vec<str> = Vec.new<str>()
+        match read_optional_file(out_file)? {
+            .None => reasons.push("missing generated file '${out_file}'"),
+            .Some(existing) => {
+                if existing != generated {
+                    reasons.push("generated file '${out_file}' is out of date (expected sha256 ${out_sha}, found ${sha256_hex(existing)})")
+                }
+            },
+        }
+        match read_optional_file(mf_path)? {
+            .None => reasons.push("missing manifest file '${mf_path}'"),
+            .Some(existing_mf) => {
+                if existing_mf != expected_manifest {
+                    reasons.push("manifest '${mf_path}' does not match current migrations and output")
+                }
+            },
+        }
+        let drifted: bool = reasons.len() > 0u64
+        return EmbedReport {
+            ok: !drifted,
+            check_only: true,
+            out_file: out_file.clone(),
+            manifest_file: mf_path,
+            migration_count: migrations.len(),
+            output_sha256: out_sha,
+            drifted,
+            reasons,
+        }
+    }
+
+    write_file_atomic(out_file, generated)?
+    write_file_atomic(mf_path, expected_manifest)?
+    EmbedReport {
+        ok: true,
+        check_only: false,
+        out_file: out_file.clone(),
+        manifest_file: mf_path,
+        migration_count: migrations.len(),
+        output_sha256: out_sha,
+        drifted: false,
+        reasons: Vec.new<str>(),
+    }
+}

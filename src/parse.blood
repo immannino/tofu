@@ -1,0 +1,396 @@
+/// Migration filename & directive parser (`tofu`, `goose`, `dbmate` formats) and directory loader.
+namespace tofu;
+
+/// Metadata produced when parsing a single `.sql` migration file.
+@derive(Eq, Show)
+pub struct ParsedFile {
+    pub migration: Migration,
+    pub has_up_marker: bool,
+    pub has_down_marker: bool,
+    pub up_start_line: u64,
+    pub down_start_line: u64,
+    pub duplicate_up_line: u64,
+    pub duplicate_down_line: u64,
+    pub raw_version_prefix: str,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_valid_slug_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+/// Extract basename from a path (after the last `/` or `\`).
+pub fn basename(path: str) -> str {
+    let bs: [u8] = path
+    let n: u64 = bs.len()
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 47u8 || bs[i] == 92u8 {
+            last_sep = .Some(i)
+        }
+        i += 1u64
+    }
+    match last_sep {
+        .Some(pos) => path[pos + 1u64..n].clone(),
+        .None => path.clone(),
+    }
+}
+
+/// Parse a migration filename of the form `<version>_<name>.sql`.
+/// Supports sequential (`0001_create_users.sql`) and timestamp (`20261227101500_create_users.sql`) versions.
+pub fn parse_filename(filename: str) -> (i64, str, str) fails { Error } {
+    let base: str = basename(filename)
+    if !base.ends_with(".sql") {
+        fail Error.InvalidMigration {
+            file: base,
+            message: "filename must end with `.sql`",
+        }
+    }
+    let stem: str = base[0u64..base.len() - 4u64].clone()
+    let bs: [u8] = stem
+    let n: u64 = bs.len()
+    let sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 95u8 {
+            sep = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(us) = sep else {
+        fail Error.InvalidMigration {
+            file: base,
+            message: "filename must match `<version>_<name>.sql` (missing `_` separator)",
+        }
+    }
+    if us == 0u64 {
+        fail Error.InvalidMigration {
+            file: base,
+            message: "missing numeric version prefix before `_`",
+        }
+    }
+    let ver_str: str = stem[0u64..us].clone()
+    for k in 0u64..ver_str.len() {
+        if !is_ascii_digit(ver_str.byte(k)) {
+            fail Error.InvalidMigration {
+                file: base,
+                message: "version prefix '${ver_str}' must contain only ASCII digits",
+            }
+        }
+    }
+    let ver: i64 = try {
+        std.num.parse_i64(ver_str)?
+    } catch {
+        _ => fail Error.InvalidMigration {
+            file: base,
+            message: "version '${ver_str}' is out of 64-bit integer range",
+        },
+    }
+    if ver <= 0i64 {
+        fail Error.InvalidMigration {
+            file: base,
+            message: "version must be a positive integer (got ${ver})",
+        }
+    }
+    let name: str = stem[us + 1u64..n].clone()
+    if name.len() == 0u64 {
+        fail Error.InvalidMigration {
+            file: base,
+            message: "migration name after `_` must not be empty",
+        }
+    }
+    for k in 0u64..name.len() {
+        if !is_valid_slug_char(name.byte(k)) {
+            fail Error.InvalidMigration {
+                file: base,
+                message: "migration name '${name}' may only contain ASCII letters, digits, `_`, and `-`",
+            }
+        }
+    }
+    (ver, name, ver_str)
+}
+
+@derive(Copy, Eq)
+priv enum FileDirective {
+    None,
+    Up { no_tx: bool },
+    Down { no_tx: bool },
+    NoTx,
+}
+
+/// Recognize `-- +tofu ...`, `-- +goose ...`, and `-- migrate:up|down` directives.
+priv fn parse_line_directive(line: view str) -> FileDirective {
+    let trimmed: str = line.trim()
+    if !trimmed.starts_with("--") { return .None }
+    let body: str = trimmed[2u64..trimmed.len()].trim()
+    let lower: str = std.text.ascii_lower_str(body)
+
+    if lower == "+tofu up" || lower == "+goose up" {
+        return .Up { no_tx: false }
+    }
+    if lower == "+tofu down" || lower == "+goose down" {
+        return .Down { no_tx: false }
+    }
+    if lower == "+tofu no transaction" || lower == "+goose no transaction" || lower == "+tofu no-transaction" {
+        return .NoTx
+    }
+    if lower == "migrate:up" {
+        return .Up { no_tx: false }
+    }
+    if lower.starts_with("migrate:up ") {
+        let no_tx: bool = lower.contains("transaction:false") || lower.contains("no transaction")
+        return .Up { no_tx }
+    }
+    if lower == "migrate:down" {
+        return .Down { no_tx: false }
+    }
+    if lower.starts_with("migrate:down ") {
+        let no_tx: bool = lower.contains("transaction:false") || lower.contains("no transaction")
+        return .Down { no_tx }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum ParseSection {
+    Preamble,
+    Up,
+    Down,
+}
+
+/// Parse a migration SQL file along with section metadata and line numbers.
+pub fn parse_migration_file(filename: str, content: str) -> ParsedFile fails { Error } {
+    let (version, name, raw_version_prefix): (i64, str, str) = parse_filename(filename)?
+    let meta: MigrationMeta = MigrationMeta {
+        version,
+        name,
+        source: basename(filename),
+        raw_version_prefix,
+    }
+    parse_migration_with_meta(meta, content)
+}
+
+/// Metadata header for `parse_migration_with_meta`.
+@derive(Eq, Show)
+pub struct MigrationMeta {
+    pub version: i64,
+    pub name: str,
+    pub source: str = "",
+    pub raw_version_prefix: str = "",
+}
+
+/// Parse migration SQL content given `MigrationMeta`.
+pub fn parse_migration_with_meta(meta: MigrationMeta, content: str) -> ParsedFile {
+    let clean: str = strip_leading_utf8_bom_local(content)
+    let bs: [u8] = clean
+    let n: u64 = bs.len()
+
+    let section: ParseSection = .Preamble
+    let preamble_buf: str = ""
+    let up_buf: str = ""
+    let down_buf: str = ""
+
+    let has_up: bool = false
+    let has_down: bool = false
+    let no_tx: bool = false
+    let up_start_line: u64 = 1u64
+    let down_start_line: u64 = 0u64
+    let dup_up_line: u64 = 0u64
+    let dup_down_line: u64 = 0u64
+
+    let i: u64 = 0u64
+    let line_no: u64 = 1u64
+    while i < n {
+        let line_start: u64 = i
+        while i < n && bs[i] != 10u8 { i += 1u64 }
+        let line_end: u64 = i
+        // Strip trailing `\r` from CRLF lines for consistent cross-platform checksums.
+        let text_end: u64 = if line_end > line_start && bs[line_end - 1u64] == 13u8 {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        let has_nl: bool = i < n && bs[i] == 10u8
+        if has_nl { i += 1u64 }
+
+        let line_view: view str = clean[line_start..text_end]
+        match parse_line_directive(line_view) {
+            .Up { no_tx: dir_no_tx } => {
+                if has_up && dup_up_line == 0u64 {
+                    dup_up_line = line_no
+                }
+                if !has_up {
+                    up_start_line = line_no + 1u64
+                }
+                has_up = true
+                if dir_no_tx { no_tx = true }
+                section = .Up
+            },
+            .Down { no_tx: dir_no_tx } => {
+                if has_down && dup_down_line == 0u64 {
+                    dup_down_line = line_no
+                }
+                if !has_down {
+                    down_start_line = line_no + 1u64
+                }
+                has_down = true
+                if dir_no_tx { no_tx = true }
+                section = .Down
+            },
+            .NoTx => {
+                no_tx = true
+            },
+            .None => {
+                match section {
+                    .Preamble => {
+                        preamble_buf.push(line_view)
+                        if has_nl { preamble_buf.push("\n") }
+                    },
+                    .Up => {
+                        up_buf.push(line_view)
+                        if has_nl { up_buf.push("\n") }
+                    },
+                    .Down => {
+                        down_buf.push(line_view)
+                        if has_nl { down_buf.push("\n") }
+                    },
+                }
+            },
+        }
+        line_no += 1u64
+    }
+
+    let up_sql: str = if has_up || has_down {
+        up_buf.trim()
+    } else {
+        // No Up/Down directive: treat entire file as forward-only Up SQL (sqlx/raw SQL compatibility).
+        preamble_buf.trim()
+    }
+    let down_sql: str = if has_down {
+        down_buf.trim()
+    } else {
+        ""
+    }
+
+    ParsedFile {
+        migration: Migration {
+            version: meta.version,
+            name: meta.name.clone(),
+            up: up_sql,
+            down: down_sql,
+            no_tx,
+            source: meta.source.clone(),
+        },
+        has_up_marker: has_up,
+        has_down_marker: has_down,
+        up_start_line,
+        down_start_line,
+        duplicate_up_line: dup_up_line,
+        duplicate_down_line: dup_down_line,
+        raw_version_prefix: meta.raw_version_prefix.clone(),
+    }
+}
+
+priv fn strip_leading_utf8_bom_local(s: str) -> str {
+    let bs: [u8] = s
+    if bs.len() >= 3u64 && bs[0] == 239u8 && bs[1] == 187u8 && bs[2] == 191u8 {
+        s[3u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Parse a `.sql` migration file into a `Migration`.
+pub fn parse_migration(filename: str, content: str) -> Migration fails { Error } {
+    parse_migration_file(filename, content)?.migration
+}
+
+/// Load all `.sql` files in `dir` as raw unparsed files sorted alphabetically by filename.
+pub fn load_raw_dir(dir: str) -> Vec<RawMigrationFile> needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail Error.Io { message: "cannot list migrations directory '${dir}': ${e}" },
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(entries.len())
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if ent.name.ends_with(".sql") {
+            let full: str = std.path.join(dir, ent.name)
+            let st: std.sys.Stat = try {
+                std.sys.Fs.stat(full)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail Error.Io { message: "cannot stat '${full}': ${kind}" },
+            }
+            if st.kind is std.sys.FileKind.File {
+                names.push(ent.name.clone())
+            }
+        }
+    }
+    names.sort()
+    let out: Vec<RawMigrationFile> = Vec.with_capacity<RawMigrationFile>(names.len())
+    for i in 0u64..names.len() {
+        let fname: str = names[i].clone()
+        let full: str = std.path.join(dir, fname)
+        let content: str = try {
+            std.sys.Fs.read_text(full)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Error.Io { message: "cannot read '${full}': ${kind}" },
+            std.Malformed { .. } => fail Error.InvalidMigration { file: fname, message: "file is not valid UTF-8" },
+        }
+        out.push(RawMigrationFile { filename: fname, content })
+    }
+    out
+}
+
+/// Load, parse, validate, and sort all `.sql` migrations in `dir` by ascending version number.
+pub fn load_dir(dir: str) -> Vec<Migration> needs { std.sys.Fs } fails { Error } {
+    let raw: Vec<RawMigrationFile> = load_raw_dir(dir)?
+    let parsed: Vec<Migration> = Vec.with_capacity<Migration>(raw.len())
+    for i in 0u64..raw.len() {
+        parsed.push(parse_migration(raw[i].filename, raw[i].content)?)
+    }
+    sort_and_validate_migrations(mut parsed)?
+    parsed
+}
+
+/// Sort `migrations` by ascending `version` and reject duplicate or non-positive versions.
+pub fn sort_and_validate_migrations(mut migrations: Vec<Migration>) fails { Error } {
+    migrations.sort_by { a, b =>
+        if a.version < b.version { Ordering.Less }
+        else if a.version > b.version { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    for i in 0u64..migrations.len() {
+        let m = migrations[i]
+        if m.version <= 0i64 {
+            fail Error.InvalidMigration {
+                file: m.source.clone(),
+                message: "migration version must be positive (got ${m.version})",
+            }
+        }
+        if m.name.trim().len() == 0u64 {
+            fail Error.InvalidMigration {
+                file: m.source.clone(),
+                message: "migration ${m.version} has an empty name",
+            }
+        }
+        if i > 0u64 && migrations[i - 1u64].version == m.version {
+            let prev = migrations[i - 1u64]
+            fail Error.DuplicateVersion {
+                version: m.version,
+                first: if prev.source.len() > 0u64 { prev.source.clone() } else { prev.name.clone() },
+                second: if m.source.len() > 0u64 { m.source.clone() } else { m.name.clone() },
+            }
+        }
+    }
+}

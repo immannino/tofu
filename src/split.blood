@@ -1,0 +1,746 @@
+/// Dialect-aware SQL statement splitter and lexical span checker for `tofu`.
+namespace tofu;
+
+/// One lexical or statement-directive issue with 1-based line coordinates.
+@derive(Eq, Show)
+pub struct SpanIssue {
+    pub line: u64,
+    pub message: str,
+    pub hint: str,
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_dollar_tag_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_dollar_tag_cont(b: u8) -> bool {
+    is_dollar_tag_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn supports_dollar_quotes(d: sql.Dialect) -> bool {
+    d is sql.Dialect.Postgres || d is sql.Dialect.Duckdb
+}
+
+priv fn supports_nested_block_comments(d: sql.Dialect) -> bool {
+    d is sql.Dialect.Postgres || d is sql.Dialect.Duckdb
+}
+
+priv fn supports_backticks(d: sql.Dialect) -> bool {
+    d is sql.Dialect.Sqlite || d is sql.Dialect.Mysql
+}
+
+priv fn supports_e_strings(d: sql.Dialect) -> bool {
+    d is sql.Dialect.Postgres || d is sql.Dialect.Duckdb
+}
+
+/// Check if a `--` comment line matches `+tofu StatementBegin`, `+goose StatementBegin`, etc.
+@derive(Copy, Eq)
+priv enum StmtDirective {
+    None,
+    Begin,
+    End,
+}
+
+priv fn classify_stmt_directive(comment_line: view str) -> StmtDirective {
+    let trimmed: str = comment_line.trim()
+    if !trimmed.starts_with("--") { return .None }
+    let body: str = trimmed[2u64..trimmed.len()].trim()
+    let lower: str = std.text.ascii_lower_str(body)
+    if lower == "+tofu statementbegin" || lower == "+goose statementbegin" {
+        .Begin
+    } else if lower == "+tofu statementend" || lower == "+goose statementend" {
+        .End
+    } else {
+        .None
+    }
+}
+
+/// Match `$tag$` starting at `start` (where `bs[start] == '$'`).
+/// Returns the byte offset immediately after the closing `$` of the opening tag, or `None`.
+priv fn match_dollar_tag(bs: [u8], start: u64, n: u64) -> Option<u64> {
+    if start + 1u64 >= n || bs[start] != 36u8 { return .None }
+    if bs[start + 1u64] == 36u8 {
+        return .Some(start + 2u64)
+    }
+    if !is_dollar_tag_start(bs[start + 1u64]) { return .None }
+    let i: u64 = start + 2u64
+    while i < n && is_dollar_tag_cont(bs[i]) {
+        i += 1u64
+    }
+    if i < n && bs[i] == 36u8 {
+        .Some(i + 1u64)
+    } else {
+        .None
+    }
+}
+
+priv fn bytes_match_at(bs: [u8], pos: u64, tag_start: u64, tag_len: u64, n: u64) -> bool {
+    if pos + tag_len > n { return false }
+    let k: u64 = 0u64
+    while k < tag_len {
+        if bs[pos + k] != bs[tag_start + k] { return false }
+        k += 1u64
+    }
+    true
+}
+
+priv fn count_newlines(bs: [u8], from: u64, to: u64) -> u64 {
+    let c: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        if bs[i] == 10u8 { c += 1u64 }
+        i += 1u64
+    }
+    c
+}
+
+priv fn strip_leading_utf8_bom(s: str) -> str {
+    let bs: [u8] = s
+    if bs.len() >= 3u64 && bs[0] == 239u8 && bs[1] == 187u8 && bs[2] == 191u8 {
+        s[3u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Remove comment-only segments and determine whether `seg` has any executable SQL tokens.
+priv fn segment_has_sql(seg: str, dialect: sql.Dialect) -> bool {
+    let bs: [u8] = seg
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        if b == 45u8 && i + 1u64 < n && bs[i + 1u64] == 45u8 {
+            i += 2u64
+            while i < n && bs[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+            let depth: u64 = 1u64
+            i += 2u64
+            let nested: bool = supports_nested_block_comments(dialect)
+            while i < n && depth > 0u64 {
+                if nested && bs[i] == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+                    depth += 1u64
+                    i += 2u64
+                } else if bs[i] == 42u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        return true
+    }
+    false
+}
+
+/// Strip `-- +tofu StatementBegin` / `StatementEnd` (and goose equivalents) directive lines
+/// while keeping the SQL body intact.
+priv fn strip_stmt_directive_lines(seg: str) -> str {
+    let out: str = ""
+    let bs: [u8] = seg
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let line_start: u64 = i
+        while i < n && bs[i] != 10u8 { i += 1u64 }
+        let line_end: u64 = i
+        let has_nl: bool = i < n && bs[i] == 10u8
+        if has_nl { i += 1u64 }
+        let dir: StmtDirective = classify_stmt_directive(seg[line_start..line_end])
+        if dir is .None {
+            out.push(seg[line_start..line_end])
+            if has_nl { out.push("\n") }
+        }
+    }
+    out.trim()
+}
+
+@derive(Copy)
+priv enum TriggerMode {
+    Normal,
+    StmtStart,
+    AfterCreate,
+    AfterCreateTemp,
+    TriggerHeader {
+        saw_on: bool,
+        saw_on_target: bool,
+        paren: u64,
+        case_depth: u64,
+    },
+    TriggerBody {
+        stmt_boundary: bool,
+        case_depth: u64,
+    },
+}
+
+priv fn init_trigger_mode(d: sql.Dialect) -> TriggerMode {
+    if d is sql.Dialect.Sqlite { .StmtStart } else { .Normal }
+}
+
+priv fn advance_trigger_word(mode: TriggerMode, word: view str) -> TriggerMode {
+    match mode {
+        .Normal => .Normal,
+        .StmtStart => if std.text.eq_ignore_ascii_case(word, "CREATE") { .AfterCreate } else { .Normal },
+        .AfterCreate => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
+            .TriggerHeader { saw_on: false, saw_on_target: false, paren: 0u64, case_depth: 0u64 }
+        } else if std.text.eq_ignore_ascii_case(word, "TEMP") || std.text.eq_ignore_ascii_case(word, "TEMPORARY") {
+            .AfterCreateTemp
+        } else {
+            .Normal
+        },
+        .AfterCreateTemp => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
+            .TriggerHeader { saw_on: false, saw_on_target: false, paren: 0u64, case_depth: 0u64 }
+        } else {
+            .Normal
+        },
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth } => {
+            if !saw_on {
+                let is_on: bool = paren == 0u64 && std.text.eq_ignore_ascii_case(word, "ON")
+                .TriggerHeader { saw_on: is_on, saw_on_target: false, paren, case_depth }
+            } else if !saw_on_target {
+                .TriggerHeader { saw_on: true, saw_on_target: true, paren, case_depth }
+            } else if std.text.eq_ignore_ascii_case(word, "CASE") {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth + 1u64 }
+            } else if std.text.eq_ignore_ascii_case(word, "END") && case_depth > 0u64 {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth - 1u64 }
+            } else if paren == 0u64 && case_depth == 0u64 && std.text.eq_ignore_ascii_case(word, "BEGIN") {
+                .TriggerBody { stmt_boundary: true, case_depth: 0u64 }
+            } else {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth }
+            }
+        },
+        .TriggerBody { stmt_boundary, case_depth } => {
+            if std.text.eq_ignore_ascii_case(word, "CASE") {
+                .TriggerBody { stmt_boundary: false, case_depth: case_depth + 1u64 }
+            } else if std.text.eq_ignore_ascii_case(word, "END") {
+                if case_depth > 0u64 {
+                    .TriggerBody { stmt_boundary: false, case_depth: case_depth - 1u64 }
+                } else if stmt_boundary {
+                    .Normal
+                } else {
+                    .TriggerBody { stmt_boundary: false, case_depth: 0u64 }
+                }
+            } else {
+                .TriggerBody { stmt_boundary: false, case_depth }
+            }
+        },
+    }
+}
+
+priv struct SplitResult {
+    priv stmts: Vec<str>,
+    priv issue: Option<SpanIssue>,
+}
+
+priv fn run_splitter(raw_script: str, dialect: sql.Dialect) -> SplitResult {
+    let script: str = strip_leading_utf8_bom(raw_script)
+    let bs: [u8] = script
+    let n: u64 = bs.len()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    let line: u64 = 1u64
+    let seg_start: u64 = 0u64
+    let in_stmt_block: bool = false
+    let stmt_block_start_line: u64 = 0u64
+    let mode: TriggerMode = init_trigger_mode(dialect)
+
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 10u8 {
+            line += 1u64
+            i += 1u64
+            continue
+        }
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+
+        // Line comment `-- ...` (also checks for StatementBegin / StatementEnd directives).
+        if b == 45u8 && i + 1u64 < n && bs[i + 1u64] == 45u8 {
+            let c_start: u64 = i
+            i += 2u64
+            while i < n && bs[i] != 10u8 { i += 1u64 }
+            let dir: StmtDirective = classify_stmt_directive(script[c_start..i])
+            match dir {
+                .Begin => {
+                    if in_stmt_block {
+                        return SplitResult {
+                            stmts: out,
+                            issue: .Some(SpanIssue {
+                                line,
+                                message: "nested StatementBegin inside an open StatementBegin block",
+                                hint: "close the previous block with `-- +tofu StatementEnd` before opening another",
+                            }),
+                        }
+                    }
+                    // Flush any SQL accumulated before StatementBegin.
+                    if c_start > seg_start {
+                        let before: str = strip_stmt_directive_lines(script[seg_start..c_start].clone())
+                        if before.len() > 0u64 && segment_has_sql(before, dialect) {
+                            out.push(before)
+                        }
+                    }
+                    in_stmt_block = true
+                    stmt_block_start_line = line
+                    seg_start = if i < n && bs[i] == 10u8 { i + 1u64 } else { i }
+                    mode = init_trigger_mode(dialect)
+                },
+                .End => {
+                    if !in_stmt_block {
+                        return SplitResult {
+                            stmts: out,
+                            issue: .Some(SpanIssue {
+                                line,
+                                message: "StatementEnd without a matching StatementBegin",
+                                hint: "add `-- +tofu StatementBegin` before the compound statement or remove this marker",
+                            }),
+                        }
+                    }
+                    let block_sql: str = strip_stmt_directive_lines(script[seg_start..c_start].clone())
+                    if block_sql.len() > 0u64 && segment_has_sql(block_sql, dialect) {
+                        out.push(block_sql)
+                    }
+                    in_stmt_block = false
+                    stmt_block_start_line = 0u64
+                    seg_start = if i < n && bs[i] == 10u8 { i + 1u64 } else { i }
+                    mode = init_trigger_mode(dialect)
+                },
+                .None => (),
+            }
+            continue
+        }
+
+        // Block comment `/* ... */` (nested on Postgres/DuckDB).
+        if b == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+            let start_line: u64 = line
+            let nested: bool = supports_nested_block_comments(dialect)
+            let depth: u64 = 1u64
+            i += 2u64
+            while i < n && depth > 0u64 {
+                if bs[i] == 10u8 {
+                    line += 1u64
+                    i += 1u64
+                } else if nested && bs[i] == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+                    depth += 1u64
+                    i += 2u64
+                } else if bs[i] == 42u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            if depth > 0u64 {
+                return SplitResult {
+                    stmts: out,
+                    issue: .Some(SpanIssue {
+                        line: start_line,
+                        message: "unterminated block comment `/*`",
+                        hint: "close the block comment with `*/`",
+                    }),
+                }
+            }
+            continue
+        }
+
+        // PostgreSQL / DuckDB E'...' backslash-escaped string literal.
+        if supports_e_strings(dialect)
+            && (b == 69u8 || b == 101u8)
+            && i + 1u64 < n
+            && bs[i + 1u64] == 39u8
+        {
+            let start_line: u64 = line
+            i += 2u64
+            let closed: bool = false
+            while i < n {
+                if bs[i] == 10u8 {
+                    line += 1u64
+                    i += 1u64
+                } else if bs[i] == 92u8 && i + 1u64 < n {
+                    if bs[i + 1u64] == 10u8 { line += 1u64 }
+                    i += 2u64
+                } else if bs[i] == 39u8 {
+                    if i + 1u64 < n && bs[i + 1u64] == 39u8 {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            if !closed {
+                return SplitResult {
+                    stmts: out,
+                    issue: .Some(SpanIssue {
+                        line: start_line,
+                        message: "unterminated escaped string literal `E'...'`",
+                        hint: "add a closing single quote `'`",
+                    }),
+                }
+            }
+            continue
+        }
+
+        // Single-quoted string literal `'...'`.
+        if b == 39u8 {
+            let start_line: u64 = line
+            i += 1u64
+            let closed: bool = false
+            while i < n {
+                if bs[i] == 10u8 {
+                    line += 1u64
+                    i += 1u64
+                } else if bs[i] == 39u8 {
+                    if i + 1u64 < n && bs[i + 1u64] == 39u8 {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            if !closed {
+                return SplitResult {
+                    stmts: out,
+                    issue: .Some(SpanIssue {
+                        line: start_line,
+                        message: "unterminated single-quoted string literal",
+                        hint: "add a closing single quote `'`",
+                    }),
+                }
+            }
+            if mode is .TriggerHeader { saw_on, saw_on_target, paren, case_depth } {
+                mode = .TriggerHeader { saw_on, saw_on_target: saw_on_target || saw_on, paren, case_depth }
+            } else if mode is .TriggerBody { case_depth, .. } {
+                mode = .TriggerBody { stmt_boundary: false, case_depth }
+            }
+            continue
+        }
+
+        // Double-quoted identifier `"..."`.
+        if b == 34u8 {
+            let start_line: u64 = line
+            i += 1u64
+            let closed: bool = false
+            while i < n {
+                if bs[i] == 10u8 {
+                    line += 1u64
+                    i += 1u64
+                } else if bs[i] == 34u8 {
+                    if i + 1u64 < n && bs[i + 1u64] == 34u8 {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            if !closed {
+                return SplitResult {
+                    stmts: out,
+                    issue: .Some(SpanIssue {
+                        line: start_line,
+                        message: "unterminated double-quoted identifier",
+                        hint: "add a closing double quote `\"`",
+                    }),
+                }
+            }
+            if mode is .TriggerHeader { saw_on, saw_on_target, paren, case_depth } {
+                mode = .TriggerHeader { saw_on, saw_on_target: saw_on_target || saw_on, paren, case_depth }
+            } else if mode is .TriggerBody { case_depth, .. } {
+                mode = .TriggerBody { stmt_boundary: false, case_depth }
+            }
+            continue
+        }
+
+        // Backtick-quoted identifier (SQLite / MySQL).
+        if b == 96u8 && supports_backticks(dialect) {
+            let start_line: u64 = line
+            i += 1u64
+            let closed: bool = false
+            while i < n {
+                if bs[i] == 10u8 {
+                    line += 1u64
+                    i += 1u64
+                } else if bs[i] == 96u8 {
+                    if i + 1u64 < n && bs[i + 1u64] == 96u8 {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        closed = true
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            if !closed {
+                return SplitResult {
+                    stmts: out,
+                    issue: .Some(SpanIssue {
+                        line: start_line,
+                        message: "unterminated backtick-quoted identifier",
+                        hint: "add a closing backtick `` ` ``",
+                    }),
+                }
+            }
+            if mode is .TriggerHeader { saw_on, saw_on_target, paren, case_depth } {
+                mode = .TriggerHeader { saw_on, saw_on_target: saw_on_target || saw_on, paren, case_depth }
+            } else if mode is .TriggerBody { case_depth, .. } {
+                mode = .TriggerBody { stmt_boundary: false, case_depth }
+            }
+            continue
+        }
+
+        // SQLite bracketed identifier `[...]`.
+        if b == 91u8 && dialect is sql.Dialect.Sqlite {
+            let start_line: u64 = line
+            i += 1u64
+            let closed: bool = false
+            while i < n {
+                if bs[i] == 10u8 {
+                    line += 1u64
+                    i += 1u64
+                } else if bs[i] == 93u8 {
+                    i += 1u64
+                    closed = true
+                    break
+                } else {
+                    i += 1u64
+                }
+            }
+            if !closed {
+                return SplitResult {
+                    stmts: out,
+                    issue: .Some(SpanIssue {
+                        line: start_line,
+                        message: "unterminated bracketed identifier `[...]`",
+                        hint: "add a closing bracket `]`",
+                    }),
+                }
+            }
+            if mode is .TriggerHeader { saw_on, saw_on_target, paren, case_depth } {
+                mode = .TriggerHeader { saw_on, saw_on_target: saw_on_target || saw_on, paren, case_depth }
+            } else if mode is .TriggerBody { case_depth, .. } {
+                mode = .TriggerBody { stmt_boundary: false, case_depth }
+            }
+            continue
+        }
+
+        // PostgreSQL / DuckDB dollar-quoted string `$$...$$` or `$tag$...$tag$`.
+        if b == 36u8 && supports_dollar_quotes(dialect) {
+            if match_dollar_tag(bs, i, n) is .Some(after_open) {
+                let start_line: u64 = line
+                let tag_start: u64 = i
+                let tag_len: u64 = after_open - i
+                let j: u64 = after_open
+                let closed: bool = false
+                while j < n {
+                    if bs[j] == 36u8 && bytes_match_at(bs, j, tag_start, tag_len, n) {
+                        line += count_newlines(bs, after_open, j)
+                        i = j + tag_len
+                        closed = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if !closed {
+                    return SplitResult {
+                        stmts: out,
+                        issue: .Some(SpanIssue {
+                            line: start_line,
+                            message: "unterminated dollar-quoted string `${script[tag_start..after_open]}`",
+                            hint: "close the dollar-quoted block with matching `${script[tag_start..after_open]}`",
+                        }),
+                    }
+                }
+                continue
+            }
+        }
+
+        // Statement delimiter `;`.
+        if b == 59u8 {
+            if in_stmt_block {
+                i += 1u64
+                continue
+            }
+            if mode is .TriggerBody { case_depth, .. } {
+                mode = .TriggerBody { stmt_boundary: true, case_depth }
+                i += 1u64
+                continue
+            }
+            let seg: str = strip_stmt_directive_lines(script[seg_start..i].clone())
+            if seg.len() > 0u64 && segment_has_sql(seg, dialect) {
+                out.push(seg)
+            }
+            seg_start = i + 1u64
+            mode = init_trigger_mode(dialect)
+            i += 1u64
+            continue
+        }
+
+        // Track SQLite trigger keywords.
+        if is_ident_start(b) {
+            let w_start: u64 = i
+            i += 1u64
+            while i < n && is_ident_cont(bs[i]) { i += 1u64 }
+            if !in_stmt_block {
+                mode = advance_trigger_word(mode, script[w_start..i])
+            }
+            continue
+        }
+
+        if !in_stmt_block {
+            if mode is .TriggerHeader { saw_on, saw_on_target, paren, case_depth } {
+                let next_paren: u64 = if b == 40u8 {
+                    paren + 1u64
+                } else if b == 41u8 && paren > 0u64 {
+                    paren - 1u64
+                } else {
+                    paren
+                }
+                mode = .TriggerHeader { saw_on, saw_on_target, paren: next_paren, case_depth }
+            } else if mode is .TriggerBody { case_depth, .. } {
+                mode = .TriggerBody { stmt_boundary: false, case_depth }
+            }
+        }
+        i += 1u64
+    }
+
+    if in_stmt_block {
+        return SplitResult {
+            stmts: out,
+            issue: .Some(SpanIssue {
+                line: stmt_block_start_line,
+                message: "StatementBegin without matching StatementEnd",
+                hint: "add `-- +tofu StatementEnd` after the compound statement",
+            }),
+        }
+    }
+
+    if seg_start < n {
+        let tail: str = strip_stmt_directive_lines(script[seg_start..n].clone())
+        if tail.len() > 0u64 && segment_has_sql(tail, dialect) {
+            out.push(tail)
+        }
+    }
+
+    SplitResult { stmts: out, issue: .None }
+}
+
+/// Split a multi-statement SQL script into trimmed executable statements for `dialect`.
+pub fn split_statements(script: str, dialect: sql.Dialect) -> Vec<str> fails { Error } {
+    let res: SplitResult = run_splitter(script, dialect)
+    if res.issue is .Some(issue) {
+        fail Error.InvalidMigration {
+            file: "",
+            message: "line ${issue.line}: ${issue.message}",
+        }
+    }
+    res.stmts
+}
+
+/// Split `script` and return both extracted statements and any lexical span issue in one pass.
+pub fn split_and_check_spans(script: str, dialect: sql.Dialect) -> (Vec<str>, Option<SpanIssue>) {
+    let res: SplitResult = run_splitter(script, dialect)
+    (res.stmts, res.issue)
+}
+
+/// Extract leading uppercase SQL keywords (skipping leading whitespace and comments)
+/// up to `max_words` tokens, useful for static analysis and transaction-control detection.
+pub fn leading_sql_keywords(stmt: str, dialect: sql.Dialect, max_words: u64) -> Vec<str> {
+    let bs: [u8] = stmt
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    let words: Vec<str> = Vec.with_capacity<str>(max_words)
+    while i < n && words.len() < max_words {
+        let b: u8 = bs[i]
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        if b == 45u8 && i + 1u64 < n && bs[i + 1u64] == 45u8 {
+            i += 2u64
+            while i < n && bs[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+            let nested: bool = supports_nested_block_comments(dialect)
+            let depth: u64 = 1u64
+            i += 2u64
+            while i < n && depth > 0u64 {
+                if nested && bs[i] == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+                    depth += 1u64
+                    i += 2u64
+                } else if bs[i] == 42u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+                    depth -= 1u64
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if is_ident_start(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_ident_cont(bs[i]) { i += 1u64 }
+            let kw: str = stmt[start..i].clone()
+            words.push(std.text.ascii_upper_str(kw))
+            continue
+        }
+        // Stop at non-identifier punctuation if we already have words, or skip quotes/parens.
+        break
+    }
+    words
+}
+
+/// Return the transaction-control keyword if `stmt` begins with explicit transaction control
+/// (`BEGIN`, `COMMIT`, `ROLLBACK`, `START TRANSACTION`, `END`, `SAVEPOINT`, `RELEASE`, `ABORT`).
+pub fn detect_tx_control(stmt: str, dialect: sql.Dialect) -> Option<str> {
+    let kws: Vec<str> = leading_sql_keywords(stmt, dialect, 2u64)
+    if kws.len() == 0u64 { return .None }
+    let w0: str = kws[0].clone()
+    if w0 == "BEGIN" || w0 == "COMMIT" || w0 == "ROLLBACK" || w0 == "ABORT" || w0 == "END"
+        || w0 == "SAVEPOINT" || w0 == "RELEASE"
+    {
+        return .Some(w0)
+    }
+    if w0 == "START" && kws.len() >= 2u64 && kws[1] == "TRANSACTION" {
+        return .Some("START TRANSACTION")
+    }
+    if w0 == "PREPARE" && kws.len() >= 2u64 && kws[1] == "TRANSACTION" {
+        return .Some("PREPARE TRANSACTION")
+    }
+    .None
+}
