@@ -33,8 +33,9 @@ jobs:
       - name: Verify toolchain
         run: blood --version
 
-      - name: Check & lint
+      - name: Fetch dependencies, check, and lint
         run: |
+          blood pkg fetch
           blood check
           blood lint
 

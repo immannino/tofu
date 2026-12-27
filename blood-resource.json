@@ -1,31 +1,63 @@
 {
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
   "name": "tofu",
   "version": "0.1.0",
-  "description": "tofu (鹅血 / E Xie — goose blood tofu, an homage to pressly/goose): database-agnostic SQL schema migration library, CLI runner, offline linter, and zero-FS Blood embedder for any sql.Db layer.",
-  "repository": "https://github.com/immannino/tofu",
+  "kind": "package",
+  "summary": "Database-agnostic SQL schema migration library, CLI runner, offline linter, and zero-FS Blood embedder (goose blood tofu).",
+  "url": "https://github.com/immannino/tofu",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/immannino/tofu.git"
+  },
   "license": "MIT",
-  "blood_toolchain": "0.0.25",
-  "pure_blood": true,
-  "ffi": false,
-  "keywords": [
+  "blood": {
+    "testedVersions": [
+      "0.0.25"
+    ],
+    "notes": "Tested on Blood 0.0.25 (macOS arm64, Linux x86_64, Linux arm64). Core engine works over any sql.Db layer."
+  },
+  "platforms": [
+    "linux",
+    "macos"
+  ],
+  "maturity": "experimental",
+  "topics": [
     "sql",
     "migrations",
     "schema",
     "database",
     "sqlite",
-    "postgres",
+    "postgresql",
     "duckdb",
-    "linter",
-    "cli",
-    "embed"
+    "cli"
   ],
-  "capabilities": [
-    "Clock",
-    "Env",
-    "Fs",
-    "Net",
-    "Random",
-    "Stdio"
+  "maintainers": [
+    {
+      "github": "immannino"
+    }
   ],
-  "entry": "tofu.main"
+  "usage": {
+    "summary": "Add tofu as a Blood dependency to run migrations over any sql.Db layer, or build the tofu CLI to manage, lint, and embed SQL migration files.",
+    "commands": [
+      {
+        "label": "Add dependency",
+        "command": "blood pkg add github:immannino/tofu@v0.1.0"
+      },
+      {
+        "label": "Build CLI",
+        "command": "blood build tofu.main -o target/tofu"
+      },
+      {
+        "label": "Embed SQL migrations",
+        "command": "tofu embed --dir migrations --out src/migrations.gen.blood"
+      }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Pure Blood with zero FFI; targets pre-alpha Blood 0.0.25.",
+      "The PostgreSQL CLI driver uses Blood's pkg/sql.pg over unaudited pre-alpha TLS and cryptography; do not rely on it for untrusted production networks."
+    ]
+  }
 }
