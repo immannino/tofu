@@ -32,7 +32,7 @@ Add `tofu` to your `package.blood`:
 ```blood
 Dep {
     name: "tofu"
-    source: .Git { url: "https://github.com/immannino/tofu.git", tag: "v0.1.1" }
+    source: .Git { url: "https://github.com/immannino/tofu.git", tag: "v0.1.2" }
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
 }
 ```
@@ -65,7 +65,7 @@ Available programmatic helpers: `tofu.cli_main()`, `tofu.exec(args)`, `tofu.run_
 
 ### Build the CLI Binary
 
-Requires Blood `0.0.25` (pinned in `workspace.blood`):
+Requires Blood `0.0.26` (pinned in `workspace.blood`):
 
 ```sh
 blood build tofu.main -o target/tofu
