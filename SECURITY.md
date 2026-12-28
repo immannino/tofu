@@ -5,7 +5,7 @@ Report a vulnerability privately through
 Please do not open a public issue for it.
 
 Fixes go into a new release of the latest version only. `tofu` is early software for a
-pre-alpha language (`Blood 0.0.25`). It is pure Blood with zero FFI; `std.crypto.sha256` is used
+pre-alpha language (`Blood 0.0.26`). It is pure Blood with zero FFI; `std.crypto.sha256` is used
 for migration and manifest checksums, and the optional PostgreSQL CLI driver relies on Blood's
 unaudited pre-alpha TLS and cryptography (`pkg/sql.pg` / `pkg/tls`) — do not use it over
 untrusted production networks.
