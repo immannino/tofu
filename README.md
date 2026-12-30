@@ -32,7 +32,7 @@ Add `tofu` to your `package.blood`:
 ```blood
 Dep {
     name: "tofu"
-    source: .Git { url: "https://github.com/immannino/tofu.git", tag: "v0.2.0" }
+    source: .Git { url: "https://github.com/immannino/tofu.git", tag: "v0.2.1" }
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
 }
 ```
@@ -43,14 +43,22 @@ Pin `tofu` in a `tools/` workspace member and invoke it via `blood run` with zer
 
 ```blood
 // tools/tofu.blood — full CLI (migrations + offline commands)
-// Provide TLS and crypto backends once at the root (Blood 0.0.27).
+// Provide TLS and crypto backends once at the root (Blood 0.0.28).
 namespace tools.tofu
 pub fn main() -> u8 {
     provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } { tofu.cli_main() }
 }
 ```
 
-The built-in `tofu.main` binary provides `tls.Unaudited` and `crypto.Unaudited` the same way. Callers of `tofu.cli_main()`, `tofu.exec(args)`, and `tofu.run_cli(args)` must provide a `tls.Tls` layer (`tls.Unaudited`, `tls.openssl` where enabled, or fail-closed `tls.Disabled`) and a `crypto.Crypto` layer (`crypto.Unaudited` or `crypto.openssl`). Those helpers declare `needs { tls.Tls, crypto.Crypto }` because they can open `postgres://` URLs (TLS plus SCRAM). Provide `tls.Unaudited` once at `main`/`test` scope; wrapping individual helpers type-checks and then fails TLS connections at runtime.
+The built-in `tofu.main` binary provides `tls.Unaudited` and `crypto.Unaudited` the same way, keeping the CLI pure Blood with zero FFI. Callers of `tofu.cli_main()`, `tofu.exec(args)`, and `tofu.run_cli(args)` must provide a `tls.Tls` layer and a `crypto.Crypto` layer. Those helpers declare `needs { tls.Tls, crypto.Crypto }` because they can open `postgres://` URLs (TLS plus SCRAM). Provide the backends once at `main`/`test` scope; wrapping individual helpers type-checks and then fails TLS connections at runtime.
+
+Backend options on Blood 0.0.28:
+
+- **Pure Blood (default for `tofu.main`)**: `tls.Unaudited` and `crypto.Unaudited`. No extra packages, no FFI, works offline after the Blood toolchain is installed.
+- **AWS-LC native backends**: `tls.awslc` and `crypto.awslc`. These replaced the removed `tls.openssl` / `crypto.openssl` packages. They need `Dep { name: "tls.awslc", allow_ffi: true, caps: [.Fs, .Random] }` and `Dep { name: "crypto.awslc", allow_ffi: true }`, then `provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }`. The first build for a target fetches pinned static archives; `--offline` / `BLOOD_OFFLINE=1` stay strictly offline. Targets without a published archive fail closed when linked.
+- **Fail-closed TLS**: `tls.Disabled` for plaintext-only tests. Pair it with a `crypto.Crypto` layer because SCRAM still needs cryptography.
+
+The library engine and the offline helpers (`cli_main_offline`, `exec_offline`, `run_offline_cli`) stay free of TLS, crypto, and FFI.
 
 For codegen/CI pipelines (`embed`, `lint`, `create`) that should hold **zero network/random/TLS/crypto capabilities**, use the offline entry points (`needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }` only):
 
@@ -70,7 +78,7 @@ Available programmatic helpers: `tofu.cli_main()`, `tofu.exec(args)`, `tofu.run_
 
 ### Build the CLI Binary
 
-Requires Blood `0.0.27` (pinned in `workspace.blood`):
+Requires Blood `0.0.28` (pinned in `workspace.blood`):
 
 ```sh
 blood build tofu.main -o target/tofu
@@ -93,11 +101,11 @@ provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Open("app.db", .{}
 }
 ```
 
-`sql.sqlite.Open` / `sql.sqlite.Memory` need `std.sys.Random` on Blood 0.0.27 so SQL `random()` / `randomblob()` can be seeded. The `tofu` engine itself still depends only on `needs { sql.Db }` (plus `std.sys.Clock` for timestamps).
+`sql.sqlite.Open` / `sql.sqlite.Memory` need `std.sys.Random` on Blood 0.0.28 so SQL `random()` / `randomblob()` can be seeded. The `tofu` engine itself still depends only on `needs { sql.Db }` (plus `std.sys.Clock` for timestamps).
 
 ### PostgreSQL (`sql.pg`)
 
-The library still runs migrations through `needs { sql.Db }` only. Opening PostgreSQL is the caller's job: on Blood 0.0.27, `sql.pg.Pooled` / `sql.pg.Open` require `tls.Tls` and `crypto.Crypto`. Provide those backends once at `main`/`test`, then hand `tofu` a `sql.Db` layer:
+The library still runs migrations through `needs { sql.Db }` only. Opening PostgreSQL is the caller's job: on Blood 0.0.28, `sql.pg.Pooled` / `sql.pg.Open` require `tls.Tls` and `crypto.Crypto`. Provide those backends once at `main`/`test`, then hand `tofu` a `sql.Db` layer:
 
 ```blood
 provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
@@ -109,7 +117,7 @@ provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
 }
 ```
 
-`tls.Unaudited` and `crypto.Unaudited` are Blood's unaudited pre-alpha backends. Prefer `tls.openssl` / `crypto.openssl` where those packages are enabled, or `tls.Disabled` for fail-closed plaintext-only tests.
+`tls.Unaudited` and `crypto.Unaudited` are Blood's unaudited pre-alpha backends. Prefer `tls.awslc` / `crypto.awslc` when a native AWS-LC backend is acceptable (FFI, extra capabilities, and a first-build archive fetch), or `tls.Disabled` for fail-closed plaintext-only tests.
 
 ### DuckDB (`czernina`) or Custom `sql.Db` Layers
 

@@ -1,6 +1,6 @@
 # AGENTS.md — Working on `tofu`
 
-`tofu` (鹅血 / E Xie — goose blood tofu, an homage to `pressly/goose`) is a pure-Blood (`0.0.27`, pinned in `workspace.blood`) SQL schema migration library, CLI runner, offline linter, and zero-FS Blood embedder (`namespace tofu`).
+`tofu` (鹅血 / E Xie — goose blood tofu, an homage to `pressly/goose`) is a pure-Blood (`0.0.28`, pinned in `workspace.blood`) SQL schema migration library, CLI runner, offline linter, and zero-FS Blood embedder (`namespace tofu`).
 
 ## Commands
 
