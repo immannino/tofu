@@ -96,7 +96,7 @@ pub fn compute_migrations_digest(migrations: [Migration]) -> str {
     std.enc.hex_32(std.crypto.sha256(buf.view_of()))
 }
 
-/// Generate a deterministic Blood 0.0.26 module embedding `migrations` for zero-FS deployment.
+/// Generate a deterministic Blood 0.0.27 module embedding `migrations` for zero-FS deployment.
 /// Exposes:
 /// - `pub const MIGRATIONS_DIGEST: str`
 /// - `pub fn migrations() -> Vec<tofu.Migration>`

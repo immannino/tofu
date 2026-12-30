@@ -652,7 +652,7 @@ priv fn dispatch_with_url(
     migrations: [Migration],
     opts: Options,
     f: CliFlags,
-) -> CliOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> CliOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if db_url == "sqlite::memory:" || db_url == ":memory:" {
         return try {
             provide { sql.sqlite.Memory } {
@@ -808,7 +808,7 @@ pub fn run_offline_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys
 }
 
 /// Run the `tofu` CLI with parsed argument strings (testable in-process).
-pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if args.len() == 0u64 || is_offline_cmd(args[0]) {
         return run_offline_cli(args)
     }
@@ -885,7 +885,7 @@ pub fn cli_main_offline() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
 }
 
 /// Run any `tofu` CLI command with explicit args, writing stdout/stderr and returning the exit code.
-pub fn exec(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+pub fn exec(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if args.len() == 0u64 || is_offline_cmd(args[0]) {
         return exec_offline(args)
     }
@@ -894,13 +894,18 @@ pub fn exec(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
 
 /// Forward process arguments (`std.os.args()`) into `tofu.exec`.
 /// Lets any Blood workspace run `tofu` via `blood run` with zero global binary install.
-pub fn cli_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+pub fn cli_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     exec(std.os.args())
 }
 
 /// CLI entrypoint (`tofu.main`).
+/// Provides `tls.Unaudited` and `crypto.Unaudited` once at the root so Postgres
+/// URLs can complete TLS and SCRAM. Callers of `cli_main` / `exec` / `run_cli`
+/// choose the backends (`tls.Unaudited`, `tls.openssl`, or fail-closed
+/// `tls.Disabled`; `crypto.Unaudited` or `crypto.openssl`). Offline helpers stay
+/// free of TLS and crypto. Library `up`/`status`/`verify` still need only `sql.Db`.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         cli_main()
     }
 }

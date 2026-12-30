@@ -173,7 +173,7 @@ test "parse_config_toml reads top-level keys and [lint]/[embed] tables" {
 }
 
 test "CLI end-to-end workflow against file-backed SQLite database" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tofu-cli-")?
         defer { let _ = try tmp.close() }
         let mdir: str = std.path.join(tmp.path(), "migrations")

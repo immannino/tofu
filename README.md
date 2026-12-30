@@ -32,7 +32,7 @@ Add `tofu` to your `package.blood`:
 ```blood
 Dep {
     name: "tofu"
-    source: .Git { url: "https://github.com/immannino/tofu.git", tag: "v0.1.2" }
+    source: .Git { url: "https://github.com/immannino/tofu.git", tag: "v0.2.0" }
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
 }
 ```
@@ -43,11 +43,16 @@ Pin `tofu` in a `tools/` workspace member and invoke it via `blood run` with zer
 
 ```blood
 // tools/tofu.blood — full CLI (migrations + offline commands)
+// Provide TLS and crypto backends once at the root (Blood 0.0.27).
 namespace tools.tofu
-pub fn main() -> u8 { provide { std.sys.Host } { tofu.cli_main() } }
+pub fn main() -> u8 {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } { tofu.cli_main() }
+}
 ```
 
-For codegen/CI pipelines (`embed`, `lint`, `create`) that should hold **zero network/random/TLS capabilities**, use the offline entry points (`needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }` only):
+The built-in `tofu.main` binary provides `tls.Unaudited` and `crypto.Unaudited` the same way. Callers of `tofu.cli_main()`, `tofu.exec(args)`, and `tofu.run_cli(args)` must provide a `tls.Tls` layer (`tls.Unaudited`, `tls.openssl` where enabled, or fail-closed `tls.Disabled`) and a `crypto.Crypto` layer (`crypto.Unaudited` or `crypto.openssl`). Those helpers declare `needs { tls.Tls, crypto.Crypto }` because they can open `postgres://` URLs (TLS plus SCRAM). Provide `tls.Unaudited` once at `main`/`test` scope; wrapping individual helpers type-checks and then fails TLS connections at runtime.
+
+For codegen/CI pipelines (`embed`, `lint`, `create`) that should hold **zero network/random/TLS/crypto capabilities**, use the offline entry points (`needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }` only):
 
 ```blood
 // tools/gen.blood — chain tofu embed + bsqlc + boapi in one `blood run tools.gen`
@@ -61,11 +66,11 @@ pub fn main() -> u8 {
 }
 ```
 
-Available programmatic helpers: `tofu.cli_main()`, `tofu.exec(args)`, `tofu.run_cli(args)`, and zero-network `tofu.cli_main_offline()`, `tofu.exec_offline(args)`, `tofu.run_offline_cli(args)`.
+Available programmatic helpers: `tofu.cli_main()`, `tofu.exec(args)`, `tofu.run_cli(args)` (need `tls.Tls` and `crypto.Crypto`), and zero-network `tofu.cli_main_offline()`, `tofu.exec_offline(args)`, `tofu.run_offline_cli(args)`.
 
 ### Build the CLI Binary
 
-Requires Blood `0.0.26` (pinned in `workspace.blood`):
+Requires Blood `0.0.27` (pinned in `workspace.blood`):
 
 ```sh
 blood build tofu.main -o target/tofu
@@ -79,7 +84,7 @@ blood build tofu.main -o target/tofu
 ### SQLite (`sql.sqlite`)
 
 ```blood
-provide { std.sys.Clock.Live, sql.sqlite.Open("app.db", .{}) } {
+provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Open("app.db", .{}) } {
     let ms = migrations.migrations() // from `tofu embed` or `tofu.load_dir("migrations")?`
     let plan = tofu.plan_up(ms.view_of(), tofu.Options {})?
     let report = tofu.up(ms.view_of(), tofu.Options {})?
@@ -88,15 +93,23 @@ provide { std.sys.Clock.Live, sql.sqlite.Open("app.db", .{}) } {
 }
 ```
 
+`sql.sqlite.Open` / `sql.sqlite.Memory` need `std.sys.Random` on Blood 0.0.27 so SQL `random()` / `randomblob()` can be seeded. The `tofu` engine itself still depends only on `needs { sql.Db }` (plus `std.sys.Clock` for timestamps).
+
 ### PostgreSQL (`sql.pg`)
 
+The library still runs migrations through `needs { sql.Db }` only. Opening PostgreSQL is the caller's job: on Blood 0.0.27, `sql.pg.Pooled` / `sql.pg.Open` require `tls.Tls` and `crypto.Crypto`. Provide those backends once at `main`/`test`, then hand `tofu` a `sql.Db` layer:
+
 ```blood
-let pool = sql.pg.Pool.open_url("postgres://app:secret@127.0.0.1:5432/mydb")?
-defer pool.close()
-provide { std.sys.Clock.Live, sql.pg.Pooled(pool) } {
-    let report = tofu.up(migrations.migrations().view_of(), tofu.Options {})?
+provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
+    let pool = sql.pg.Pool.open_url("postgres://app:secret@127.0.0.1:5432/mydb")?
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } {
+        let report = tofu.up(migrations.migrations().view_of(), tofu.Options {})?
+    }
 }
 ```
+
+`tls.Unaudited` and `crypto.Unaudited` are Blood's unaudited pre-alpha backends. Prefer `tls.openssl` / `crypto.openssl` where those packages are enabled, or `tls.Disabled` for fail-closed plaintext-only tests.
 
 ### DuckDB (`czernina`) or Custom `sql.Db` Layers
 
