@@ -32,7 +32,7 @@ priv fn sample_migrations() -> Vec<Migration> {
 
 test "engine full lifecycle on sql.sqlite.Memory: status, plan, dry_run, up, verify, down, redo" {
     let ms: Vec<Migration> = sample_migrations()
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         // Brand-new DB: status and plan are strictly read-only (work even under sql.ReadOnly!).
         provide { sql.ReadOnly } {
             let st0: StatusReport = status(ms.view_of(), Options {})?
@@ -119,7 +119,7 @@ test "engine full lifecycle on sql.sqlite.Memory: status, plan, dry_run, up, ver
 
 test "engine detects checksum mismatch, missing-on-disk, and out-of-order migrations" {
     let ms: Vec<Migration> = sample_migrations()
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         // Apply v1 and v3 (leaving v2 absent initially).
         let subset: Vec<Migration> = [ms[0].clone(), ms[2].clone()]
         // Create posts table inside v3's up? Instead use standalone independent migrations.
@@ -182,7 +182,7 @@ test "engine detects checksum mismatch, missing-on-disk, and out-of-order migrat
 }
 
 test "engine transactional rollback vs non-tx dirty state and recovery" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         // Transactional migration fails on statement 2 -> statement 1 rolls back atomically!
         let bad_tx: Migration = Migration {
             version: 1i64,
@@ -239,7 +239,7 @@ test "engine down fails cleanly when Down SQL is missing" {
         up: "CREATE TABLE fwd (id INTEGER PRIMARY KEY);",
         down: "",
     }
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let _ = up([m.clone()], Options {})?
         let res = try down([m], Options {})
         assert res is .Err(Error.MissingDown { version: 1i64, .. })
@@ -247,7 +247,7 @@ test "engine down fails cleanly when Down SQL is missing" {
 }
 
 test "portable lock contention, stale lock reclamation, and force_unlock" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let opts: Options = Options { lock_ttl_ms: 10_000i64 }
         acquire_lock(opts, 1_000i64, "worker-a")?
 
