@@ -2,7 +2,7 @@
 /// database-agnostic SQL schema migration library, CLI runner, linter, and Blood embedder (`namespace tofu`).
 Package {
     name: "tofu"
-    version: "0.2.2"
+    version: "0.2.3"
     entry: "tofu.main"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
